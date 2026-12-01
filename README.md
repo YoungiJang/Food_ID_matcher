@@ -13,6 +13,7 @@ vision 모델 → dish_id(예: 1) → results/vnutri_fndds_map.csv → FNDDS fdc
 1. 설치와 데이터 준비
 2. 매핑 만들기 (GPU, 선택)
 3. 영양소 조회 (GPU 불필요)
+9. **(실험 단계)** 식사 사진에서 바로 매칭: VLM이 사진을 보고 음식을 알아낸 뒤 같은 절차로 FNDDS에 매핑
 
 ---
 
@@ -46,6 +47,8 @@ python -m venv .venv
 | 선택 | `Qwen/Qwen2.5-32B-Instruct` (4-bit) | Apache-2.0 | 65.5GB | 약 20GB |
 | 검토 | `microsoft/phi-4` (8-bit) | MIT | 29.3GB | 약 16GB |
 | 평가 전용 심사 | `mistralai/Mistral-Small-24B-Instruct-2501` (4-bit) | Apache-2.0 | 47.2GB | 약 14GB |
+| (9장) 사진 인식·선택 | `Qwen/Qwen3-VL-8B-Instruct` (bf16) | Apache-2.0 | 17GB | 약 19GB |
+| (9장) 평가 전용 VLM 심사 | `mistralai/Mistral-Small-3.1-24B-Instruct-2503` (4-bit) | Apache-2.0 | 48GB | 약 16GB |
 
 선택, 검토, 심사 모델은 일부러 **서로 다른 계열**로 골랐습니다. 같은 계열 모델끼리는 서로의 답을 후하게 평가하는 경향이 있기 때문입니다.
 
@@ -174,7 +177,8 @@ V-Nutri 레시피 48종 (dish_id 51개)
 ## 6. 폴더 구조
 
 ```
-food_matcher.py          모든 명령 (prepare, rewrite, retrieve, llm-match, llm-review, evaluate, judge, compare, lookup)
+food_matcher.py          모든 명령 (prepare, rewrite, retrieve, llm-match, llm-review, evaluate, judge, compare, lookup,
+                         9장의 vlm-describe, meal-filter, meal-labels, meal-nutrients, vlm-judge 등)
 scripts/download_data.sh 원본 다운로드 (FNDDS는 SHA256 검증, V-Nutri는 커밋 고정)
 scripts/auto_experiment.py  자동 실험 한 단계
 docs/matching_rubric.md  매칭 판단 규칙
@@ -209,3 +213,50 @@ results/                 실행 결과 (git에는 vnutri_fndds_map.csv만 포함
   ```
   V-Nutri의 바탕이 된 HD-EPIC(Perrett et al., CVPR 2025)도 함께 인용하세요.
 - **모델:** 위 표의 각 라이선스를 따릅니다.
+- **식사 사진 예시 세트 (9장):** EgoLife 데이터셋(1인칭 생활 영상, 연구용) 일부입니다. 연구·개발용으로만 쓰고 외부에 공개하지 않는 조건이라 **이 저장소에 포함하지 않습니다.** 받은 사람은 `data/raw/vlm_examples/`에 풀어 쓰고, 이 폴더는 git에서 제외됩니다.
+
+---
+
+## 9. 식사 사진에서 바로 매칭 (VLM, 실험 단계)
+
+스마트글래스로 찍은 식사 사진 6장을 VLM이 보고 음식을 알아낸 뒤, 1~4장과 같은 검색·선택 절차로 FNDDS에 매핑합니다. VLM이 찾은 음식 하나를 V-Nutri 레시피 하나처럼 다룹니다(키 `<세트>#<번호>`).
+
+```
+사진 6장 ─▶ ① vlm-describe   VLM(Qwen3-VL-8B)이 음식마다 이름·재료·조리법·FNDDS 식 설명을 JSON으로
+          ─▶ ② meal-filter    양념(간장, 케첩 등)과 아주 적은 양(20g 미만) 제외
+          ─▶ ③ retrieve       ①의 이름·재료·설명으로 FNDDS 후보 40개 (2장과 같은 검색)
+          ─▶ ④ llm-match --vlm  같은 VLM이 사진과 후보를 함께 보고 선택 (5회 다수결)
+                               다수결이 "맞는 후보 없음"이면 표를 받은 후보 중 최다 득표, 없으면 검색 1위 (confidence low)
+          ─▶ ⑤ meal-nutrients  (선택) 그램 × 100g당 영양소
+```
+
+### 실행 (현재 최고 설정, 24GB GPU 1장)
+```bash
+PY=.venv/bin/python; R=results/meal; VLM=Qwen/Qwen3-VL-8B-Instruct
+$PY food_matcher.py vlm-describe --prompt v4 --out $R/foods_v4.json      # --sets 로 사진 폴더 지정 (기본 data/raw/vlm_examples/...)
+$PY food_matcher.py meal-filter --items $R/foods_v4.json --out $R/foods.json
+$PY food_matcher.py retrieve --items $R/foods.json -k 40 --rerank --out $R/candidates.csv
+$PY food_matcher.py llm-match --vlm --model $VLM --quantize none --items $R/foods.json --candidates $R/candidates.csv \
+    --top 40 --rules v2 --none-policy keep --out $R/map.csv
+$PY food_matcher.py meal-nutrients --mapping $R/map.csv --items $R/foods.json --out $R/nutrients.csv
+# 평가: 사진을 보는 다른 계열 VLM이 음식마다 1~5점 + 사람 라벨 재현율
+$PY food_matcher.py vlm-judge --prompt present $R/map.csv
+```
+사진 폴더 구조는 `set_XX_<이름>/frame_1.jpg … frame_6.jpg`와 `meta.json`(사람 라벨 `human_label_foods`)입니다.
+
+### 실험 결과 (예시 10세트, 심사: Mistral-Small-3.1이 "사진에 보이는 그 음식을 FNDDS 항목이 잘 나타내는가"를 1~5점)
+| 실행 | 구성 | 음식 수 | 심사 평균 | 4점 이상 | 사람 라벨 재현율 |
+|---|---|---|---|---|---|
+| 기존 파이프라인 | VLM 이름(v3) → 2장 절차 (Qwen-32B 선택 + phi-4 검토) | 17 | 4.24 | 82% | 65% |
+| **현재 설정** | 위 실행 절차 (v4 인식 + VLM 하나로 선택) | 18 | 4.11 | 78% | 61% |
+| v6 | 사진에 보이는 음식 전부 나열 | 54 | 3.33 | 48% | 61% |
+| v7 | 사진 한 장씩 인식 후 합치기 (`vlm-describe-frames`) | 59 | 3.05 | 41% | 52% |
+
+- **모델 하나(VLM)로 선택해도 기존 2개 모델 절차와 비슷합니다.** 같은 인식 결과에서 선택만 바꿨을 때 평균 3.52(VLM 하나) vs 3.48(Qwen-32B + phi-4)이었습니다("착용자가 먹은 음식" 기준 채점).
+- **매핑은 이름이 구체적이면 잘 됩니다.** 사람 라벨 이름을 그대로 넣으면(`meal-labels`) "shrimp chips", "toast", "cake"는 5점, "drink", "chips", "snack"처럼 일반적인 이름은 2점이었습니다.
+- **병목은 인식입니다.** 사람 라벨의 약 40%를 놓치고(특히 음식이 많은 식탁), 음료·과자를 일반적인 이름으로 부릅니다. 모든 음식을 나열하게 하거나(v6) 사진별로 나눠 물으면(v7) 없는 음식과 반복이 늘어 오히려 나빠졌습니다.
+
+### 한계
+- **평가 데이터가 10세트뿐이고 정답 매핑이 없습니다.** 사람 라벨은 식탁 단위의 일반적인 이름(soup, drink)이라 재현율의 대략적인 점검에만 씁니다. 음식 1~2개 차이는 잡음과 구분되지 않습니다.
+- **심사 VLM도 틀립니다.** 작은 음식(과자, 감자튀김)을 사진에서 찾지 못하거나, 시스템이 붙인 이름과 관계없이 매핑된 항목이 사진 어딘가에 있으면 높은 점수를 주는 경우가 있습니다.
+- **그램은 VLM 추정값이라 열량은 대략값입니다.**

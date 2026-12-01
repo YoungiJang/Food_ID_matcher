@@ -9,6 +9,15 @@
     evaluate     정답 매핑 없이 평가 (득표율, 검토 통과율, V-Nutri 실측 영양값과의 일관성)
     judge        평가 전용 심사 모델(Mistral-Small-24B)이 요리와 매칭 항목의 유사도를 1~5점으로 채점
 
+식사 사진 → FNDDS (VLM, 실험 단계. README 9장):
+    vlm-describe         VLM(Qwen3-VL-8B)이 식사 사진을 보고 음식 목록(이름, 재료, 조리법, FNDDS 식 설명)을 JSON 으로
+    vlm-describe-frames  사진 한 장씩 인식 후 같은 음식끼리 묶기 (실험했으나 더 나빴음)
+    meal-filter          양념·소량 항목 제외
+    retrieve / llm-match --items ...  같은 검색·선택 절차. llm-match --vlm 이면 VLM 이 사진도 보고 고른다
+    meal-nutrients       매핑 + 그램 → 음식별·식사별 영양소
+    meal-labels / meal-reference / meal-merge   평가·비교용 입력 만들기
+    vlm-judge            평가 전용 VLM(Mistral-Small-3.1)이 사진을 보고 1~5점 + 사람 라벨 재현율
+
 실행 시 (온라인, 매번):
     lookup       V-Nutri dish_id → 매핑 테이블 → FNDDS 영양소 65개 (100g 당)
 
@@ -58,6 +67,11 @@ REVIEW_MODEL = "microsoft/phi-4"
 JUDGE_MODEL = "mistralai/Mistral-Small-24B-Instruct-2501"  # 평가 전용. 선택·검토 모델과 다른 계열
 EMBED_MODEL = "BAAI/bge-m3"
 RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
+VLM_MODEL = "Qwen/Qwen3-VL-8B-Instruct"                      # 식사 사진 → 음식 인식 (+ 후보 선택)
+VLM_JUDGE_MODEL = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"  # 평가 전용 VLM. Qwen 과 다른 계열
+MODEL_REVISIONS = {VLM_MODEL: "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"}  # 예시 세트를 만든 버전
+
+MEAL_SETS = RAW / "vlm_examples" / "vlm_examples_20261127"  # 식사 세트: set_XX/frame_*.jpg (외부 공개 금지)
 
 META_COLUMNS = ("fdc_id", "description", "wweia_category", "basis")
 MAPPING_COLUMNS = ["recipe_key", "recipe_name", "fdc_id", "fndds_description", "match_type", "confidence", "reason"]
@@ -82,8 +96,13 @@ def write_jsonl(path, records):
         f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in records)
 
 
-def load_recipes(rewrites=QUERY_REWRITES):
-    """recipe_key → {name, ingredients[], rewrites[]} (vnutri_ids.csv 순서 유지)."""
+def load_recipes(rewrites=QUERY_REWRITES, items=None):
+    """recipe_key → {name, ingredients[], rewrites[]} (vnutri_ids.csv 순서 유지).
+
+    items 가 있으면 V-Nutri 레시피 대신 vlm-describe 결과(식사 사진에서 찾은 음식)를 쓴다.
+    """
+    if items:
+        return load_meal_items(items)
     recipes = OrderedDict((r["recipe_key"], {"name": r["recipe_name"], "ingredients": [], "rewrites": []})
                           for r in read_csv(VNUTRI_IDS))
     for r in read_csv(VNUTRI_INGREDIENTS):
@@ -150,6 +169,18 @@ def prepare(top_ingredients=5):
 
 # --------------------------------------------------------------- llm (공통)
 
+def quantization(quantize):
+    import logging
+
+    import torch
+    from transformers import BitsAndBytesConfig
+
+    logging.getLogger("bitsandbytes").setLevel(logging.ERROR)  # 8bit 연산마다 반복되는 dtype 변환 경고
+    return {"none": None,
+            "8bit": BitsAndBytesConfig(load_in_8bit=True),
+            "4bit": BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16)}[quantize]
+
+
 def load_llm(model_name, quantize="8bit", gpu=0):
     """모델을 GPU 한 장에 올리고 generate(messages) -> str 함수를 돌려준다 (greedy 디코딩).
 
@@ -157,17 +188,11 @@ def load_llm(model_name, quantize="8bit", gpu=0):
     여러 장에 나누면 출력이 망가졌다. 14B 급은 bf16(약 29GB)이 24GB 에 안 들어가서 기본값을 8bit(약 16GB)로
     둔다. 48GB GPU 라면 --quantize none 으로 bf16 을 쓸 수 있다.
     """
-    import logging
-
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    logging.getLogger("bitsandbytes").setLevel(logging.ERROR)  # 8bit 연산마다 반복되는 dtype 변환 경고
-    quant = {"none": None,
-             "8bit": BitsAndBytesConfig(load_in_8bit=True),
-             "4bit": BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16)}[quantize]
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16, quantization_config=quant,
+    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16, quantization_config=quantization(quantize),
                                                  device_map={"": gpu})
 
     def generate(messages, max_new_tokens=512):
@@ -203,7 +228,10 @@ def ask_json(generate, messages, validate, max_retries=1):
 
 
 def dish_lines(recipe):
-    return [f"Dish: {recipe['name']}", f"Ingredients: {', '.join(recipe['ingredients'])}"]
+    lines = [f"Dish: {recipe['name']}", f"Ingredients: {', '.join(recipe['ingredients'])}"]
+    if recipe.get("cooking"):  # vlm-describe 결과에만 있음
+        lines.append(f"Preparation seen in photos: {recipe['cooking']}")
+    return lines
 
 
 # -------------------------------------------------------------------- rewrite
@@ -314,7 +342,7 @@ def diversify(order, descriptions, k, per_head):
 
 
 def retrieve(out=CANDIDATES, model_name=EMBED_MODEL, k=30, per_head=6, rewrites=QUERY_REWRITES,
-             rerank=False, rerank_pool=80, keep_rrf=0):
+             rerank=False, rerank_pool=80, keep_rrf=0, items=None):
     """레시피마다 여러 순위표를 RRF(각 순위표에서 1/(60+순위) 합산)로 합쳐 후보 top-k 를 뽑는다.
 
     순위표:
@@ -332,7 +360,7 @@ def retrieve(out=CANDIDATES, model_name=EMBED_MODEL, k=30, per_head=6, rewrites=
     fndds = [(r["fdc_id"], r["description"]) for r in docs]
     descriptions = [d for _, d in fndds]
     position = {fdc_id: i for i, (fdc_id, _) in enumerate(fndds)}
-    recipes = load_recipes(rewrites)
+    recipes = load_recipes(rewrites, items)
 
     df = Counter(t for d in descriptions for t in set(tokens(d)))
     idf = {t: math.log(len(fndds) / c) for t, c in df.items()}
@@ -430,11 +458,18 @@ RULES_V2 = """Rules, in priority order:
 match_type: "exact" = same dish and preparation; "approx" = similar dish or main component only; "none" = choice 0."""
 RULE_SETS = {"v1": RULES, "v2": RULES_V2}
 
-def select_prompt(rules):
+PHOTO_NOTE = """You also see the photos of the meal (smart-glasses frames from the eater's point of view). The dish
+name and ingredients were written by another model from these photos and may be too general or partly wrong:
+look at the photos to decide what the food really is (dish type, visible ingredients, preparation), and judge the
+candidates against what you see.
+"""
+
+
+def select_prompt(rules, photos=False):
     return f"""You map a home-cooked dish to the single best matching entry of the USDA FNDDS food database.
 You are given the dish name, its ingredient list, and a numbered list of FNDDS candidates (in random order),
 each with the main ingredients of its FNDDS recipe. Compare ingredients, not only names.
-
+{PHOTO_NOTE if photos else ""}
 {rules}
 
 Work in this order and write it into the JSON:
@@ -467,18 +502,22 @@ def vote_confidence(share):
 
 
 def llm_match(out=MAPPING_SELECT, model_name=SELECT_MODEL, top=30, runs=5, seed=0, quantize="8bit", gpu=0,
-              rules="v1"):
+              rules="v1", items=None, candidates_path=CANDIDATES, vlm=False, none_policy="none"):
     """선택 모델이 레시피마다 후보 순서를 섞어 runs 번 고르고 다수결로 정한다. 정답 영양값은 쓰지 않는다.
 
     순서를 섞는 이유: LLM 은 목록 앞쪽을 고르는 경향(위치 편향)이 있다. 다수결 득표율(vote_share)을
     confidence 로 쓴다 (0.8 이상 high, 0.6 이상 medium, 그 외 low). 원본 응답은 <out>.jsonl 에 남긴다.
+    vlm 이면 선택 모델이 VLM 이고, 음식마다 그 식사의 사진을 함께 보고 고른다 (items 필요).
+    none_policy="keep" 이면 다수결이 none 일 때 표를 받은 후보 중 최다 득표, 없으면 검색 1위를 쓴다 (confidence low).
+    검토 단계 없이 쓸 때를 위한 것으로, llm-review 의 --none-policy keep 과 같은 이유다.
     """
     import random
 
-    candidates = load_candidates(top)
+    candidates = load_candidates(top, candidates_path)
     ingredients = fndds_ingredients()
-    recipes = load_recipes()
-    generate = load_llm(model_name, quantize, gpu)
+    recipes = load_recipes(items=items)
+    generate = load_vlm(model_name, quantize, gpu) if vlm else load_llm(model_name, quantize, gpu)
+    system = select_prompt(RULE_SETS[rules], photos=vlm)
 
     rows, log = [], []
     for key, r in recipes.items():
@@ -488,9 +527,9 @@ def llm_match(out=MAPPING_SELECT, model_name=SELECT_MODEL, top=30, runs=5, seed=
             order = list(range(len(cands)))
             random.Random(f"{seed}-{key}-{run}").shuffle(order)
             shown = [cands[i] for i in order]
-            ans, attempts = ask_json(generate, [{"role": "system", "content": select_prompt(RULE_SETS[rules])},
-                                                {"role": "user", "content": "\n".join(
-                                                    dish_lines(r) + candidate_lines(shown, ingredients))}],
+            text = "\n".join(dish_lines(r) + candidate_lines(shown, ingredients))
+            ans, attempts = ask_json(generate, [{"role": "system", "content": system},
+                                                {"role": "user", "content": photo_content(r, text) if vlm else text}],
                                      validate_selection(len(shown)))
             log.append({"recipe_key": key, "run": run, "order": order, "attempts": attempts})
             if ans:
@@ -504,11 +543,18 @@ def llm_match(out=MAPPING_SELECT, model_name=SELECT_MODEL, top=30, runs=5, seed=
         rank = {fdc_id: i for i, (fdc_id, _) in enumerate(cands)}
         # 동점이면 검색 순위가 높은 후보, none("")은 동점에서 가장 뒤
         winner = max(tally, key=lambda f: (tally[f], -rank.get(f, len(cands))))
+        fallback = ""
+        if winner == "" and none_policy == "keep" and cands:
+            voted = [f for f in tally if f]
+            winner = max(voted, key=lambda f: (tally[f], -rank[f])) if voted else cands[0][0]
+            fallback = "선택 다수결이 none → 표를 받은 후보 중 최다 득표 유지" if voted else "선택 다수결이 none → 검색 1위 유지"
         winner_votes = [v for v in votes if v[0] == winner]
-        match_type = Counter(v[1] for v in winner_votes).most_common(1)[0][0]
+        match_type = Counter(v[1] for v in winner_votes).most_common(1)[0][0] if winner_votes else "approx"
         share = round(tally[winner] / runs, 2)
         desc = dict(cands).get(winner, "")
-        rows.append([key, r["name"], winner, desc, match_type, vote_confidence(share), winner_votes[0][2],
+        confidence = "low" if fallback else vote_confidence(share)
+        reason = (f"{fallback}. " if fallback else "") + (winner_votes[0][2] if winner_votes else "")
+        rows.append([key, r["name"], winner, desc, "approx" if fallback else match_type, confidence, reason,
                      share, json.dumps(dict(tally))])
         print(f'{key} {r["name"]} -> {desc or "(none)"} [{match_type}, votes {share}]', flush=True)
 
@@ -550,7 +596,7 @@ def validate_review(n_candidates, proposed):
 
 
 def llm_review(selection=MAPPING_SELECT, out=MAPPING, model_name=REVIEW_MODEL, top=30, quantize="8bit", gpu=0,
-               runs=1, seed=0, none_policy="none", rules="v1"):
+               runs=1, seed=0, none_policy="none", rules="v1", items=None, candidates_path=CANDIDATES):
     """검토 모델(선택 모델과 다른 계열)이 선택 결과를 검토하고, 아래 규칙으로 최종 매핑을 정한다.
 
     - accept: 선택 결과 유지, confidence 는 선택 단계의 득표율 기준
@@ -563,9 +609,9 @@ def llm_review(selection=MAPPING_SELECT, out=MAPPING, model_name=REVIEW_MODEL, t
     """
     import random
 
-    candidates = load_candidates(top)
+    candidates = load_candidates(top, candidates_path)
     ingredients = fndds_ingredients()
-    recipes = load_recipes()
+    recipes = load_recipes(items=items)
     generate = load_llm(model_name, quantize, gpu)
 
     rows, log = [], []
@@ -690,6 +736,442 @@ def judge(mappings, out_dir=RESULTS / "judge", model_name=JUDGE_MODEL, quantize=
         summary[name] = {"mean_score": round(sum(values) / len(values), 3), "n": len(values),
                          "score_distribution": dict(sorted(Counter(values).items())),
                          "share_ge_4": round(sum(v >= 4 for v in values) / len(values), 3)}
+    with open(Path(out_dir) / "summary.json", "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+# ----------------------------------------------------------------- meal (VLM)
+# 스마트글래스 식사 사진 → VLM 이 음식 인식 → 같은 검색·선택 절차로 FNDDS 매칭 → 영양소.
+# 음식 하나를 V-Nutri 레시피 하나처럼 다룬다: key "<세트>#<번호>", name·ingredients·rewrites 는 VLM 답에서 온다.
+
+VLM_PROMPT_V3 = """These are frames from smart glasses worn by one person during a meal, in time order. List the foods and drinks that the camera wearer is eating or drinking, including food in the wearer's hand, on the wearer's own plate or bowl, or being picked up by the wearer. Ignore food that clearly belongs to other people. For each item give:
+- name: short common English name (e.g. 'rice', 'pizza', 'cola', 'watermelon'); a general name if unsure (e.g. 'noodles', 'fruit', 'drink')
+- components: main visible ingredients
+- cooking: fried, stir-fried, boiled, steamed, baked, grilled, raw, packaged, or unknown
+- amount and unit: how much the wearer seems to eat in this meal (unit: piece, slice, bowl, cup, plate, glass, can, bottle, handful, ...)
+- grams: your estimate of the total grams the wearer eats
+- confidence: 0.0-1.0
+Answer only JSON: {"foods": [{"name": "...", "components": ["..."], "cooking": "...", "amount": 1, "unit": "...", "grams": 0, "confidence": 0.0}]}"""
+
+# v4: 이름을 사진이 보여 주는 만큼 구체적으로, FNDDS 식 설명 2개를 함께 (검색 쿼리로 씀).
+# 예시는 예시 세트의 음식과 겹치지 않게 골랐다.
+VLM_PROMPT_V4 = """These are frames from smart glasses worn by one person during a meal, in time order. List the foods and drinks that the camera wearer is eating or drinking, including food in the wearer's hand, on the wearer's own plate or bowl, or being picked up by the wearer. Ignore food that clearly belongs to other people, and sauces or condiments on their own.
+Look closely before naming a food: name it as specifically as the photos allow, judging from its color, contents, shape and packaging (what kind of soup, noodles, snack, drink, meat or bread it is). Use a general name only when the photos do not show more.
+For each item give:
+- name: specific common English name (e.g. 'chicken noodle soup' rather than 'soup', 'tortilla chips' rather than 'snack', 'orange juice' rather than 'drink')
+- components: main visible ingredients
+- cooking: fried, stir-fried, boiled, steamed, baked, grilled, raw, packaged, or unknown
+- descriptions: 2 short descriptions of the food in the style of the USDA FNDDS food database, which names foods generically by what they are made of (e.g. "Chicken noodle soup, home recipe", "Tortilla chips, plain", "Orange juice, 100%, freshly squeezed")
+- amount and unit: how much the wearer seems to eat in this meal (unit: piece, slice, bowl, cup, plate, glass, can, bottle, handful, ...)
+- grams: your estimate of the total grams the wearer eats
+- confidence: 0.0-1.0
+Answer only JSON: {"foods": [{"name": "...", "components": ["..."], "cooking": "...", "descriptions": ["...", "..."], "amount": 1, "unit": "...", "grams": 0, "confidence": 0.0}]}"""
+# v5: v4 + 양념·소스는 따로 적지 않고, 요리 위 토핑·고명은 그 요리에 포함. 음식 하나는 한 번만.
+VLM_PROMPT_V5 = VLM_PROMPT_V4.replace(
+    "Ignore food that clearly belongs to other people, and sauces or condiments on their own.",
+    "Ignore food that clearly belongs to other people. Do not list sauces, condiments, dips or seasonings (e.g. soy sauce, "
+    "mustard, salad dressing, salt) as separate items, even when the bottle or dish is visible. Toppings and garnish that are "
+    "part of a dish (e.g. cheese on a burger, nuts on a salad) belong to that dish, not to a separate item. List each food once.")
+assert VLM_PROMPT_V5 != VLM_PROMPT_V4
+# v6: 누가 먹는지와 양은 묻지 않는다. 사진에 보이는 음식·음료의 종류를 모두 구체적으로 (목적: 영양소 DB 매핑).
+VLM_PROMPT_V6 = """These are frames from smart glasses worn by one person during a meal, in time order. List every distinct food and drink that appears in the photos: on the table, on plates and in bowls, in anyone's hands, in packages, cups, cans or bottles. Do not decide who eats it, and do not estimate amounts.
+Do not list sauces, condiments, dips or seasonings (e.g. soy sauce, mustard, salad dressing, salt) as separate items, even when the bottle or dish is visible. Toppings and garnish that are part of a dish (e.g. cheese on a burger, nuts on a salad) belong to that dish. List each kind of food once.
+Look closely before naming a food: name it as specifically as the photos allow, judging from its color, contents, shape, packaging and any readable label (what kind of soup, noodles, snack, drink, meat or bread it is). Use a general name only when the photos do not show more.
+For each item give:
+- name: specific common English name (e.g. 'chicken noodle soup' rather than 'soup', 'tortilla chips' rather than 'snack', 'orange juice' rather than 'drink')
+- components: main visible ingredients
+- cooking: fried, stir-fried, boiled, steamed, baked, grilled, raw, packaged, or unknown
+- descriptions: 2 short descriptions of the food in the style of the USDA FNDDS food database, which names foods generically by what they are made of (e.g. "Chicken noodle soup, home recipe", "Tortilla chips, plain", "Orange juice, 100%, freshly squeezed")
+- confidence: 0.0-1.0 that this food is really in the photos
+Answer only JSON: {"foods": [{"name": "...", "components": ["..."], "cooking": "...", "descriptions": ["...", "..."], "confidence": 0.0}]}"""
+VLM_PROMPTS = {"v3": VLM_PROMPT_V3, "v4": VLM_PROMPT_V4, "v5": VLM_PROMPT_V5, "v6": VLM_PROMPT_V6}
+
+
+def meal_sets(root=MEAL_SETS):
+    """세트 이름 → 사진 경로 목록 (frame_1.jpg … 시간 순)."""
+    return OrderedDict((d.name, sorted(map(str, d.glob("frame_*.jpg")), key=lambda f: int(re.findall(r"\d+", Path(f).name)[0])))
+                       for d in sorted(Path(root).glob("set_*")) if d.is_dir())
+
+
+def photo_content(item, text):
+    """VLM 메시지 내용: 그 식사의 사진들 + 텍스트."""
+    from PIL import Image
+    return [{"type": "image", "image": Image.open(f).convert("RGB")} for f in item["images"]] + [{"type": "text", "text": text}]
+
+
+def load_vlm(model_name=VLM_MODEL, quantize="none", gpu=0, max_new_tokens=600):
+    """VLM 을 GPU 한 장에 올리고 generate(messages) -> str 함수를 돌려준다 (greedy 디코딩).
+
+    메시지 내용은 문자열 또는 [{"type": "image", "image": PIL.Image}, {"type": "text", "text": ...}] 목록.
+    """
+    import torch
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    revision = MODEL_REVISIONS.get(model_name)
+    processor = AutoProcessor.from_pretrained(model_name, revision=revision)
+    model = AutoModelForImageTextToText.from_pretrained(model_name, revision=revision, dtype=torch.bfloat16,
+                                                        quantization_config=quantization(quantize),
+                                                        device_map={"": gpu}).eval()
+
+    def generate(messages, max_new_tokens=max_new_tokens):
+        messages = [{**m, "content": [{"type": "text", "text": m["content"]}]} if isinstance(m["content"], str) else m
+                    for m in messages]
+        inputs = processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, return_dict=True,
+                                               return_tensors="pt").to(model.device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        return processor.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+
+    return generate
+
+
+def validate_foods(ans):
+    foods = ans.get("foods")
+    if not isinstance(foods, list):
+        return "foods must be a list"
+    for f in foods:
+        if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not f["name"].strip():
+            return "every food needs a non-empty name"
+        if "grams" in f and (not isinstance(f["grams"], (int, float)) or f["grams"] < 0):
+            return "grams must be a non-negative number"
+    return None
+
+
+def vlm_describe(out, prompt="v4", model_name=VLM_MODEL, quantize="none", gpu=0, root=MEAL_SETS):
+    """VLM 이 식사마다 사진을 보고 음식 목록(이름, 재료, 조리법, FNDDS 식 설명 등)을 JSON 으로 답한다.
+
+    보이는 음식을 모두 나열하게 하면(v6) 답이 길어져 600 토큰에서 JSON 이 잘렸다. 그래서 답 길이 한도를 1500 으로 둔다.
+    """
+    generate = load_vlm(model_name, quantize, gpu, max_new_tokens=1500)
+    meals, log = [], []
+    for name, frames in meal_sets(root).items():
+        ans, attempts = ask_json(generate, [{"role": "user", "content": photo_content({"images": frames},
+                                                                                     VLM_PROMPTS[prompt])}],
+                                 validate_foods)
+        log.append({"set": name, "attempts": attempts})
+        meals.append(filter_meal_foods([{"set": name, "frames": frames, "foods": ans["foods"] if ans else []}])[0])
+        print(name, "->", "; ".join(f'{f["name"]} {f.get("grams", "")}g' for f in meals[-1]["foods"]) or "(invalid)", flush=True)
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).write_text(json.dumps(meals, ensure_ascii=False, indent=1))
+    write_jsonl(Path(out).with_suffix(".jsonl"), log)
+    print(f"wrote {out}")
+
+
+# v7: 사진 한 장씩 묻는다. 한 번에 여섯 장의 모든 음식을 나열하게 하면(v6) 같은 항목을 반복하거나 없는 음식을
+# 만들어 냈다. 한 장의 답은 짧고, 작은 음식이 잘 보이는 장면에서 찾을 기회가 생긴다. 여러 장의 결과는 vlm-describe 가 합친다.
+VLM_PROMPT_FRAME = """This is one frame from smart glasses worn by a person during a meal. List the distinct foods and drinks clearly visible in this frame: on the table, on plates and in bowls, in anyone's hands, in packages, cups, cans or bottles. List at most 8 items, the most clearly visible first, and each kind of food only once. Only list what you can actually see in this frame.
+Do not list sauces, condiments, dips or seasonings (e.g. soy sauce, mustard, salad dressing, salt). Toppings and garnish that are part of a dish (e.g. cheese on a burger, nuts on a salad) belong to that dish.
+Name each food as specifically as the frame allows, judging from its color, contents, shape, packaging and any readable label (what kind of soup, noodles, snack, drink, meat or bread it is).
+For each item give:
+- name: specific common English name (e.g. 'chicken noodle soup' rather than 'soup', 'tortilla chips' rather than 'snack', 'orange juice' rather than 'drink')
+- components: main visible ingredients
+- cooking: fried, stir-fried, boiled, steamed, baked, grilled, raw, packaged, or unknown
+- descriptions: 2 short descriptions of the food in the style of the USDA FNDDS food database (e.g. "Chicken noodle soup, home recipe", "Tortilla chips, plain", "Orange juice, 100%, freshly squeezed")
+- confidence: 0.0-1.0 that this food is really in the frame
+Answer only JSON: {"foods": [{"name": "...", "components": ["..."], "cooking": "...", "descriptions": ["...", "..."], "confidence": 0.0}]}"""
+
+GROUP_PROMPT = """Below are the foods that a model found in individual frames of the same meal, as "<frame>.<item>: name (components)".
+The same food usually appears in several frames under slightly different names. Group the items that refer to the same kind
+of food or drink. Different names for the same food belong together (e.g. "cola" and "Coca-Cola, canned"; "white rice" and
+"steamed rice"), but different foods stay apart even when similar (e.g. "beer" and "cola"; "scrambled egg" and "boiled egg";
+"potato chips" and "shrimp chips"). Every item id must appear in exactly one group.
+Answer only JSON: {"groups": [["1.1", "3.2"], ["1.2"], ...]}"""
+
+
+def validate_groups(ids):
+    def validate(ans):
+        groups = ans.get("groups")
+        if not isinstance(groups, list) or not all(isinstance(g, list) and g for g in groups):
+            return "groups must be a list of non-empty lists of item ids"
+        flat = [i for g in groups for i in g]
+        if sorted(flat) != sorted(ids):
+            return f"every item id must appear exactly once; ids: {ids}"
+        return None
+    return validate
+
+
+def merge_frame_foods(frames_meals, min_support=2, single_conf=None):
+    """사진별 음식 + 묶음 → 식사의 음식 목록. 묶음마다 대표 이름은 가장 많이 나온 이름(동률이면 확신도가 높은 쪽).
+
+    support(나온 사진 수)가 min_support 이상인 음식만 남긴다. single_conf 가 있으면 한 장에서만 나왔어도
+    확신도가 그 이상이면 남긴다. 빠진 음식은 meal["dropped"] 에 남긴다.
+    """
+    meals = []
+    for m in frames_meals:
+        items = {f"{fi}.{ii}": f for fi, foods in enumerate(m["frame_foods"], 1) for ii, f in enumerate(foods, 1)}
+        foods, dropped = [], []
+        for group in m["groups"]:
+            members = [items[i] for i in group]
+            names = Counter(f["name"].strip().lower() for f in members)
+            rep_ = max(members, key=lambda f: (names[f["name"].strip().lower()], f.get("confidence", 0)))
+            cooking = Counter(f.get("cooking", "") for f in members if f.get("cooking") not in ("", "unknown", None))
+            components = list(OrderedDict.fromkeys(c for f in members for c in f.get("components", []) if isinstance(c, str)))
+            food = {"name": rep_["name"], "components": components[:6], "cooking": cooking.most_common(1)[0][0] if cooking else "",
+                    "descriptions": rep_.get("descriptions", []), "confidence": max(f.get("confidence", 0) for f in members),
+                    "support": len({i.split(".")[0] for i in group}), "aliases": sorted(names)}
+            keep = food["support"] >= min_support or (single_conf is not None and food["confidence"] >= single_conf)
+            (foods if keep else dropped).append(food if keep else {**food, "dropped_because": f"support {food['support']}"})
+        foods.sort(key=lambda f: -f["support"])
+        meals.append({"set": m["set"], "frames": m["frames"], "foods": foods, "dropped": dropped})
+    return meals
+
+
+def vlm_describe_frames(out, model_name=VLM_MODEL, quantize="none", gpu=0, root=MEAL_SETS, min_support=2, single_conf=None):
+    """사진마다 VLM 에 음식을 묻고(v7), 같은 음식끼리 묶어(VLM 이 항목 번호만 묶음) 식사의 음식 목록을 만든다.
+
+    사진별 답과 묶음은 <out>.frames.json 에 남겨, meal-merge 로 다른 기준(min_support, single_conf)을 다시 적용할 수 있다.
+    """
+    generate = load_vlm(model_name, quantize, gpu, max_new_tokens=900)
+    raw, log = [], []
+    for name, frames in meal_sets(root).items():
+        frame_foods = []
+        for k, frame in enumerate(frames, 1):
+            ans, attempts = ask_json(generate, [{"role": "user", "content": photo_content({"images": [frame]}, VLM_PROMPT_FRAME)}],
+                                     validate_foods)
+            log.append({"set": name, "frame": k, "attempts": attempts})
+            foods = filter_meal_foods([{"set": name, "frames": [frame], "foods": ans["foods"] if ans else []}])[0]["foods"]
+            frame_foods.append(foods[:8])
+        listing = [f"{fi}.{ii}: {f['name']} ({', '.join(c for c in f.get('components', []) if isinstance(c, str))})"
+                   for fi, foods in enumerate(frame_foods, 1) for ii, f in enumerate(foods, 1)]
+        ids = [s.split(":")[0] for s in listing]
+        groups = []
+        if ids:
+            ans, attempts = ask_json(generate, [{"role": "system", "content": GROUP_PROMPT},
+                                                {"role": "user", "content": "\n".join(listing)}], validate_groups(ids))
+            log.append({"set": name, "group": True, "attempts": attempts})
+            if ans:
+                groups = ans["groups"]
+            else:  # 묶음 실패: 같은 이름끼리만 묶는다
+                by_name = OrderedDict()
+                for s in listing:
+                    by_name.setdefault(s.split(": ", 1)[1].split(" (")[0].strip().lower(), []).append(s.split(":")[0])
+                groups = list(by_name.values())
+        raw.append({"set": name, "frames": frames, "frame_foods": frame_foods, "groups": groups})
+        meal = merge_frame_foods(raw[-1:], min_support, single_conf)[0]
+        print(name, "->", "; ".join(f'{f["name"]} x{f["support"]}' for f in meal["foods"]),
+              "| dropped:", "; ".join(f["name"] for f in meal["dropped"]), flush=True)
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).with_suffix(".frames.json").write_text(json.dumps(raw, ensure_ascii=False, indent=1))
+    Path(out).write_text(json.dumps(merge_frame_foods(raw, min_support, single_conf), ensure_ascii=False, indent=1))
+    write_jsonl(Path(out).with_suffix(".jsonl"), log)
+    print(f"wrote {out}")
+
+
+def meal_merge(frames_json, out, min_support=2, single_conf=None):
+    meals = merge_frame_foods(json.loads(Path(frames_json).read_text()), min_support, single_conf)
+    Path(out).write_text(json.dumps(meals, ensure_ascii=False, indent=1))
+    print(f"wrote {out} ({sum(len(m['foods']) for m in meals)} foods)")
+
+
+# 이름만으로 양념임이 분명한 것만 (butter, pepper 처럼 음식 이름에도 쓰이는 단어는 넣지 않음)
+CONDIMENTS = re.compile(r"\b(soy sauce|ketchup|mayonnaise|mustard(?! greens)|vinegar|hot sauce|chili sauce|chili oil|sriracha|"
+                        r"seasoning|condiment|dipping sauce|salad dressing)\b", re.I)
+MIN_GRAMS = 20
+
+
+def filter_meal_foods(meals):
+    """양념(간장, 케첩 등)과 MIN_GRAMS g 미만 항목을 뺀다. 영양 기여는 작은데 그램 추정이 틀리면 나트륨·당이 크게 틀린다.
+
+    음식마다 원래 번호(index)를 남겨 키가 바뀌지 않게 하고, 뺀 항목은 meal["dropped"] 에 이유와 함께 남긴다.
+    """
+    for meal in meals:
+        kept, dropped = [], meal.get("dropped", [])
+        for i, f in enumerate(meal["foods"], 1):
+            f.setdefault("index", i)
+            why = ("condiment" if CONDIMENTS.search(f["name"]) else
+                   f"under {MIN_GRAMS} g" if f.get("grams", MIN_GRAMS) < MIN_GRAMS else "")
+            (dropped.append({**f, "dropped_because": why}) if why else kept.append(f))
+        meal["foods"], meal["dropped"] = kept, dropped
+    return meals
+
+
+def meal_filter(items, out):
+    meals = filter_meal_foods(json.loads(Path(items).read_text()))
+    Path(out).write_text(json.dumps(meals, ensure_ascii=False, indent=1))
+    for m in meals:
+        if m["dropped"]:
+            print(m["set"], "dropped:", "; ".join(f'{f["name"]} {f["grams"]}g ({f["dropped_because"]})' for f in m["dropped"]))
+    print(f"wrote {out}")
+
+
+def load_meal_items(path):
+    """vlm-describe 결과 → recipe_key("<세트>#<번호>") → {name, ingredients, rewrites, cooking, images, grams}."""
+    items = OrderedDict()
+    for meal in json.loads(Path(path).read_text()):
+        for i, f in enumerate(meal["foods"], 1):
+            cooking = f.get("cooking", "")
+            items[f'{meal["set"]}#{f.get("index", i)}'] = {
+                "name": f["name"], "ingredients": [c for c in f.get("components", []) if isinstance(c, str)],
+                "rewrites": [d for d in f.get("descriptions", []) if isinstance(d, str)],
+                "cooking": "" if cooking in ("", "unknown") else cooking,
+                "images": meal["frames"], "grams": f.get("grams", 0)}
+    return items
+
+
+LABEL_FALLBACK = {"set_01_noodles": ["noodles", "cola"]}  # 라벨 구간 밖이라 라벨이 없음. meta.json 메모 ("사진을 직접 보면 국수와 콜라")
+
+
+def meal_labels(root=MEAL_SETS):
+    """세트 → 사람 라벨 음식 이름 목록 (식탁 단위라 누가 먹었는지는 구분하지 않음)."""
+    return OrderedDict((name, json.loads((Path(root) / name / "meta.json").read_text())["human_label_foods"]
+                        or LABEL_FALLBACK.get(name, [])) for name in meal_sets(root))
+
+
+def meal_label_items(out, root=MEAL_SETS):
+    """사람 라벨의 음식 이름을 vlm-describe 결과와 같은 형식으로 쓴다. 인식 오류 없이 매핑 단계만 평가하는 입력이다."""
+    sets = meal_sets(root)
+    meals = [{"set": name, "frames": sets[name], "foods": [{"name": n} for n in labels]}
+             for name, labels in meal_labels(root).items()]
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).write_text(json.dumps(meals, ensure_ascii=False, indent=1))
+    print(f"wrote {out} ({sum(len(m['foods']) for m in meals)} foods)")
+
+
+def meal_reference(out, root=MEAL_SETS):
+    """예시 세트의 meta.json 에 들어 있는 기존 파이프라인(VLM 이름 → v8 매칭) 결과를 매핑 CSV 로 옮긴다 (비교 기준)."""
+    rows = []
+    for name in meal_sets(root):
+        meta = json.loads((Path(root) / name / "meta.json").read_text())
+        for i, m in enumerate(meta["our_fndds_mapping"], 1):
+            rows.append([f"{name}#{i}", m["vlm_name"], m["fdc_id"], m["fndds"], m["match_type"],
+                         m["match_confidence"], "", m["grams"]])
+    write_csv(out, MAPPING_COLUMNS + ["grams"], rows)
+    print(f"wrote {out} ({len(rows)} foods)")
+
+
+MEAL_NUTRIENTS = ("Energy (KCAL)", "Protein (G)", "Total lipid (fat) (G)", "Carbohydrate, by difference (G)")
+
+
+def meal_nutrients(mapping, out, items=None):
+    """매핑 + 그램 → 음식별, 식사별 영양소 (열량, 단백질, 지방, 탄수화물). 그램은 매핑의 grams 열 또는 VLM 추정값."""
+    fndds = {r["fdc_id"]: r for r in read_csv(FNDDS_TABLE)}
+    grams = {k: v["grams"] for k, v in load_meal_items(items).items()} if items else {}
+    rows, totals = [], OrderedDict()
+    for r in read_csv(mapping):
+        g = float(r.get("grams") or grams.get(r["recipe_key"], 0))
+        per100 = fndds.get(r["fdc_id"])
+        eaten = [round(float(per100[c] or 0) * g / 100, 1) if per100 else 0 for c in MEAL_NUTRIENTS]
+        rows.append([r["recipe_key"], r["recipe_name"], r["fdc_id"], r["fndds_description"], g] + eaten)
+        meal = r["recipe_key"].split("#")[0]
+        totals[meal] = [round(a + b, 1) for a, b in zip(totals.get(meal, [0] * len(eaten)), eaten)]
+    write_csv(out, ["recipe_key", "food", "fdc_id", "fndds_description", "grams"] + list(MEAL_NUTRIENTS), rows)
+    write_csv(Path(out).with_name(Path(out).stem + "_by_meal.csv"), ["set"] + list(MEAL_NUTRIENTS),
+              [[m] + v for m, v in totals.items()])
+    print(f"wrote {out}")
+
+
+VLM_JUDGE_PROMPT = """You are an independent judge of a food-logging system. You see photos from smart glasses worn by one person
+during a meal. The system says the wearer eats a food it calls "{name}", and it mapped that food to an entry of the USDA FNDDS
+food database, whose nutrient values will be used.
+Rate how well the FNDDS entry represents the food that the wearer actually eats, judged from the photos.
+
+5 = same food with the same main ingredients and preparation
+4 = same food; minor differences (variant, cooking fat, a missing side or topping)
+3 = similar food type, or only the main component matches
+2 = related but clearly different food (e.g. a plain broth for a soup with solid ingredients, a different kind of snack)
+1 = wrong food, or the named food is not in the photos or not eaten by the wearer
+
+Answer with one JSON object only: {{"seen": "<the food you see, in a few words>", "score": <1-5>, "reason": "<one short sentence>"}}"""
+
+# present: 누가 먹었는지는 따지지 않고, 사진에 보이는 그 음식을 FNDDS 항목이 잘 나타내는지
+VLM_JUDGE_PROMPT_PRESENT = """You are an independent judge of a food-recognition system. You see photos from smart glasses taken during a
+meal. The system says a food it calls "{name}" appears in the photos, and it mapped that food to an entry of the USDA FNDDS
+food database, whose nutrient values will be used. It does not matter who eats the food or how much.
+Find that food in the photos (it may be small, in someone's hand, in a package or a cup), then rate how well the FNDDS entry
+represents it.
+
+5 = same food with the same main ingredients and preparation
+4 = same food; minor differences (variant, cooking fat, a missing side or topping)
+3 = similar food type, or only the main component matches
+2 = related but clearly different food (e.g. a plain broth for a soup with solid ingredients, a different kind of snack)
+1 = wrong food, or no such food appears in the photos
+
+Answer with one JSON object only: {{"seen": "<the food you see, in a few words>", "score": <1-5>, "reason": "<one short sentence>"}}"""
+VLM_JUDGE_PROMPTS = {"eaten": VLM_JUDGE_PROMPT, "present": VLM_JUDGE_PROMPT_PRESENT}
+
+RECALL_PROMPT = """A human annotator listed the foods and drinks on the table during a meal. A system listed the foods it found in photos
+of the same meal. For each human label, give the number of the system food that refers to the same food or drink (a more
+specific or more general name for the same food counts, e.g. "drink" and "cola", "snack" and "shrimp chips"), or 0 if none does.
+Answer with one JSON object only: {"matches": {"<human label>": <number or 0>, ...}}"""
+
+
+def validate_recall(labels, n):
+    def validate(ans):
+        m = ans.get("matches")
+        if not isinstance(m, dict) or set(m) != set(labels):
+            return f"matches must have exactly these keys: {labels}"
+        if not all(isinstance(v, int) and 0 <= v <= n for v in m.values()):
+            return f"every value must be an integer from 0 to {n}"
+        return None
+    return validate
+
+
+def vlm_judge(mappings, out_dir=RESULTS / "meal" / "judge", model_name=VLM_JUDGE_MODEL, quantize="4bit", gpu=0,
+              root=MEAL_SETS, prompt="eaten"):
+    """평가 전용 VLM(인식·선택 VLM 과 다른 계열)이 사진을 보고 음식마다 FNDDS 항목이 맞는지 1~5점으로 매긴다.
+
+    심사 모델은 사진, 시스템이 붙인 음식 이름, FNDDS 이름·구성 재료만 본다. 같은 (세트, 이름, fdc_id) 는 한 번만 채점한다.
+    prompt="eaten": 착용자가 먹지 않은 음식이면 1점. prompt="present": 사진에 보이기만 하면 된다 (누가 먹는지, 양은 무관).
+    빠뜨린 음식은 이 점수에 드러나지 않아서, 사람 라벨(식탁 단위) 중 시스템 음식 목록에 있는 비율(label_recall)을 따로 센다.
+    라벨과 시스템 이름의 대응은 심사 모델이 텍스트로 판단한다.
+    """
+    sets = meal_sets(root)
+    ingredients = fndds_ingredients()
+    tables = {Path(m).parent.name if Path(m).stem == "map" else Path(m).stem: read_csv(m) for m in mappings}
+    pairs = sorted({(r["recipe_key"].split("#")[0], r["recipe_name"].lower(), r["fdc_id"], r["fndds_description"])
+                    for rows in tables.values() for r in rows if r["fdc_id"]})
+
+    generate = load_vlm(model_name, quantize, gpu)
+    scores, log = {}, []
+    for meal, name, fdc_id, desc in pairs:
+        text = "\n".join([f"Food named by the system: {name}", f"FNDDS entry: {desc}",
+                          f"FNDDS recipe ingredients: {ingredients.get(fdc_id, '')}"])
+        ans, attempts = ask_json(generate, [{"role": "system", "content": VLM_JUDGE_PROMPTS[prompt].format(name=name)},
+                                            {"role": "user", "content": photo_content({"images": sets[meal]}, text)}],
+                                 validate_judgement)
+        log.append({"set": meal, "name": name, "fdc_id": fdc_id, "attempts": attempts})
+        scores[meal, name, fdc_id] = (ans["score"], ans.get("seen", ""), ans.get("reason", "")) if ans else (None, "", "invalid")
+        print(f"{meal} {name} | {desc} -> {scores[meal, name, fdc_id][:2]}", flush=True)
+
+    labels = meal_labels(root)
+    recall = {}  # (세트, 시스템 이름 목록) → 라벨별 대응 이름 ("" 이면 놓침)
+    for rows in tables.values():
+        for meal in sets:
+            names = tuple(sorted({r["recipe_name"] for r in rows if r["recipe_key"].split("#")[0] == meal}))
+            if (meal, names) in recall or not labels[meal]:
+                continue
+            text = "\n".join([f"Human labels: {labels[meal]}", "System foods:"] + [f"{i}. {n}" for i, n in enumerate(names, 1)])
+            ans, attempts = ask_json(generate, [{"role": "system", "content": RECALL_PROMPT}, {"role": "user", "content": text}],
+                                     validate_recall(labels[meal], len(names)))
+            log.append({"set": meal, "recall_names": names, "attempts": attempts})
+            recall[meal, names] = {k: (names[v - 1] if v else "") for k, v in ans["matches"].items()} if ans else {}
+
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    write_jsonl(Path(out_dir) / "judge_log.jsonl", log)
+    summary = {"judge_model": model_name, "prompt": prompt}
+    for tname, rows in tables.items():
+        out_rows, values = [], []
+        for r in rows:
+            meal = r["recipe_key"].split("#")[0]
+            score, seen, reason = scores.get((meal, r["recipe_name"].lower(), r["fdc_id"]), (1, "", "no match"))
+            out_rows.append([r["recipe_key"], r["recipe_name"], r["fdc_id"], r["fndds_description"], score, seen, reason])
+            if score is not None:
+                values.append(score)
+        write_csv(Path(out_dir) / f"{tname}.csv", ["recipe_key", "food", "fdc_id", "fndds_description", "judge_score",
+                                                    "judge_seen", "judge_reason"], out_rows)
+        summary[tname] = {"mean_score": round(sum(values) / len(values), 3), "n": len(values),
+                          "score_distribution": dict(sorted(Counter(values).items())),
+                          "share_ge_4": round(sum(v >= 4 for v in values) / len(values), 3)}
+        found, missed = 0, {}
+        for meal in sets:
+            names = tuple(sorted({r["recipe_name"] for r in rows if r["recipe_key"].split("#")[0] == meal}))
+            m = recall.get((meal, names), {})
+            found += sum(bool(v) for v in m.values())
+            if any(not v for v in m.values()):
+                missed[meal] = [k for k, v in m.items() if not v]
+        summary[tname]["label_recall"] = round(found / sum(map(len, labels.values())), 3)
+        summary[tname]["missed_labels"] = missed
     with open(Path(out_dir) / "summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -886,6 +1368,7 @@ def main():
     s.add_argument("--rerank", action="store_true", help="크로스 인코더로 후보 재정렬")
     s.add_argument("--rerank-pool", type=int, default=80)
     s.add_argument("--keep-rrf", type=int, default=0, help="재순위화와 관계없이 남길 RRF 상위 후보 수")
+    s.add_argument("--items", type=Path, help="V-Nutri 레시피 대신 쓸 vlm-describe 결과")
 
     s = sub.add_parser("llm-match", help="선택 모델 다수결 → results/vnutri_fndds_map_select.csv")
     s.add_argument("--out", type=Path, default=MAPPING_SELECT)
@@ -893,6 +1376,11 @@ def main():
     s.add_argument("--runs", type=int, default=5, help="후보 순서를 섞어 실행할 횟수")
     s.add_argument("--rules", choices=sorted(RULE_SETS), default="v1", help="판단 규칙 버전")
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--items", type=Path, help="V-Nutri 레시피 대신 쓸 vlm-describe 결과")
+    s.add_argument("--candidates", type=Path, default=CANDIDATES)
+    s.add_argument("--vlm", action="store_true", help="선택 모델이 VLM: 음식마다 식사 사진을 함께 본다 (--items 필요)")
+    s.add_argument("--none-policy", choices=["none", "keep"], default="none",
+                   help="다수결이 '맞는 후보 없음'일 때: none 으로 둘지, 표를 받은 후보(없으면 검색 1위)를 쓸지")
     llm_options(s, SELECT_MODEL)
 
     s = sub.add_parser("llm-review", help="검토 모델 → results/vnutri_fndds_map.csv (최종)")
@@ -904,12 +1392,61 @@ def main():
     s.add_argument("--none-policy", choices=["none", "keep"], default="none",
                    help="검토 모델이 '맞는 후보 없음'이라고 할 때: none 으로 바꿀지, 선택 결과를 유지할지")
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--items", type=Path, help="V-Nutri 레시피 대신 쓸 vlm-describe 결과")
+    s.add_argument("--candidates", type=Path, default=CANDIDATES)
     llm_options(s, REVIEW_MODEL)
 
     s = sub.add_parser("judge", help="평가 전용 심사 모델이 매핑을 1~5점으로 채점 → results/judge/")
     s.add_argument("mappings", type=Path, nargs="+", help="채점할 매핑 CSV (여러 개 가능)")
     s.add_argument("--out-dir", type=Path, default=RESULTS / "judge")
     llm_options(s, JUDGE_MODEL)
+    s.set_defaults(quantize="4bit")
+
+    s = sub.add_parser("vlm-describe", help="식사 사진 → VLM 이 찾은 음식 목록 (JSON)")
+    s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--prompt", choices=sorted(VLM_PROMPTS), default="v4")
+    s.add_argument("--sets", type=Path, default=MEAL_SETS, help="set_XX/frame_*.jpg 가 있는 폴더")
+    llm_options(s, VLM_MODEL)
+    s.set_defaults(quantize="none")
+
+    s = sub.add_parser("vlm-describe-frames", help="사진 한 장씩 VLM 인식(v7) → 같은 음식 묶기 → 음식 목록 (JSON)")
+    s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--sets", type=Path, default=MEAL_SETS)
+    s.add_argument("--min-support", type=int, default=2, help="음식을 남길 최소 사진 수")
+    s.add_argument("--single-conf", type=float, help="한 장에서만 나왔어도 이 확신도 이상이면 남김")
+    llm_options(s, VLM_MODEL)
+    s.set_defaults(quantize="none")
+
+    s = sub.add_parser("meal-merge", help="vlm-describe-frames 의 사진별 결과(.frames.json)에 다른 기준을 다시 적용")
+    s.add_argument("--frames", type=Path, required=True)
+    s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--min-support", type=int, default=2)
+    s.add_argument("--single-conf", type=float)
+
+    s = sub.add_parser("meal-filter", help="vlm-describe 결과에서 양념·소량 항목 제외")
+    s.add_argument("--items", type=Path, required=True)
+    s.add_argument("--out", type=Path, required=True)
+
+    s = sub.add_parser("meal-labels", help="사람 라벨 음식 이름 → 음식 목록 (매핑 단계만 평가하는 입력)")
+    s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--sets", type=Path, default=MEAL_SETS)
+
+    s = sub.add_parser("meal-reference", help="예시 세트 meta.json 의 기존 파이프라인 결과 → 매핑 CSV")
+    s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--sets", type=Path, default=MEAL_SETS)
+
+    s = sub.add_parser("meal-nutrients", help="매핑 + 그램 → 음식별·식사별 영양소")
+    s.add_argument("--mapping", type=Path, required=True)
+    s.add_argument("--items", type=Path, help="vlm-describe 결과 (그램). 매핑에 grams 열이 있으면 생략")
+    s.add_argument("--out", type=Path, required=True)
+
+    s = sub.add_parser("vlm-judge", help="평가 전용 VLM 이 사진을 보고 매핑을 1~5점으로 채점")
+    s.add_argument("mappings", type=Path, nargs="+")
+    s.add_argument("--out-dir", type=Path, default=RESULTS / "meal" / "judge")
+    s.add_argument("--sets", type=Path, default=MEAL_SETS)
+    s.add_argument("--prompt", choices=sorted(VLM_JUDGE_PROMPTS), default="eaten",
+                   help="eaten: 착용자가 먹은 음식인지까지 / present: 사진에 보이는 음식이면 됨")
+    llm_options(s, VLM_JUDGE_MODEL)
     s.set_defaults(quantize="4bit")
 
     s = sub.add_parser("evaluate", help="정답 매핑 없이 평가 → results/eval_report.json")
@@ -934,11 +1471,29 @@ def main():
     elif a.command == "rewrite":
         rewrite(a.out, a.model, a.quantize, a.gpu, a.prompt)
     elif a.command == "retrieve":
-        retrieve(a.out, a.model, a.k, a.per_head, a.rewrites, a.rerank, a.rerank_pool, a.keep_rrf)
+        retrieve(a.out, a.model, a.k, a.per_head, a.rewrites, a.rerank, a.rerank_pool, a.keep_rrf, a.items)
     elif a.command == "llm-match":
-        llm_match(a.out, a.model, a.top, a.runs, a.seed, a.quantize, a.gpu, a.rules)
+        llm_match(a.out, a.model, a.top, a.runs, a.seed, a.quantize, a.gpu, a.rules, a.items, a.candidates, a.vlm,
+                  a.none_policy)
     elif a.command == "llm-review":
-        llm_review(a.selection, a.out, a.model, a.top, a.quantize, a.gpu, a.runs, a.seed, a.none_policy, a.rules)
+        llm_review(a.selection, a.out, a.model, a.top, a.quantize, a.gpu, a.runs, a.seed, a.none_policy, a.rules,
+                   a.items, a.candidates)
+    elif a.command == "vlm-describe":
+        vlm_describe(a.out, a.prompt, a.model, a.quantize, a.gpu, a.sets)
+    elif a.command == "vlm-describe-frames":
+        vlm_describe_frames(a.out, a.model, a.quantize, a.gpu, a.sets, a.min_support, a.single_conf)
+    elif a.command == "meal-merge":
+        meal_merge(a.frames, a.out, a.min_support, a.single_conf)
+    elif a.command == "meal-filter":
+        meal_filter(a.items, a.out)
+    elif a.command == "meal-labels":
+        meal_label_items(a.out, a.sets)
+    elif a.command == "meal-reference":
+        meal_reference(a.out, a.sets)
+    elif a.command == "meal-nutrients":
+        meal_nutrients(a.mapping, a.out, a.items)
+    elif a.command == "vlm-judge":
+        vlm_judge(a.mappings, a.out_dir, a.model, a.quantize, a.gpu, a.sets, a.prompt)
     elif a.command == "judge":
         judge(a.mappings, a.out_dir, a.model, a.quantize, a.gpu)
     elif a.command == "evaluate":
