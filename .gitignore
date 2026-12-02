@@ -6,6 +6,8 @@ data/fndds_recipes.csv
 data/vnutri_ids.csv
 # 실행할 때마다 덮어쓰는 검색 결과 (각 실행의 사본은 results/<run>/ 에 있음)
 data/retrieval_candidates.csv
+# meal-fast 가 만드는 FNDDS 임베딩 캐시
+data/fndds_embeddings.pt
 
 # 파이프라인 실행 결과 (매핑, 평가, 실험 기록): 직접 실행해서 만든다. 최종 매핑 테이블만 포함
 results/*
@@ -15,6 +17,7 @@ results/*
 slurm/
 
 .venv/
+.venv-vllm/
 __pycache__/
 logs/
 *.pyc

@@ -16,7 +16,9 @@
     retrieve / llm-match --items ...  같은 검색·선택 절차. llm-match --vlm 이면 VLM 이 사진도 보고 고른다
     meal-nutrients       매핑 + 그램 → 음식별·식사별 영양소
     meal-labels / meal-reference / meal-merge   평가·비교용 입력 만들기
-    meal-gold-eval       참고 정답표(사진을 보고 만든 음식 목록 + FNDDS 항목 판정)로 채점. 현재 기준 평가 (GPU 불필요)
+    meal-fast            현재 설정: 모델 상주, v8 인식 → 정리 → 검색 → 점수 선택 (답 기호의 확률, 생성 없음). 식사당 약 19초
+    meal-rubric-eval     블라인드 정답 규칙으로 채점 (평가용 식사, 식사 단위 평균 + 95% 구간). 현재 기준 평가 (GPU 불필요)
+    meal-gold-eval       개발용 10세트의 참고 정답표로 채점 (GPU 불필요)
     vlm-judge / meal-eval  평가 전용 VLM(Mistral-Small-3.1) 채점. 심사 모델이 약해 참고용
 
 실행 시 (온라인, 매번):
@@ -214,19 +216,46 @@ def ask_json(generate, messages, validate, max_retries=1):
     log = []
     for attempt in range(max_retries + 1):
         text = generate(messages)
-        m = re.search(r"\{.*\}", text, re.S)
-        try:
-            ans = json.loads(m.group(0)) if m else None
-            error = validate(ans) if isinstance(ans, dict) else "no JSON object found"
-        except json.JSONDecodeError as e:
-            ans, error = None, f"invalid JSON: {e}"
+        ans, error = parse_json(text, validate)
         log.append({"attempt": attempt, "output": text, "error": error})
         if not error:
             return ans, log
-        messages = messages + [{"role": "assistant", "content": text},
-                               {"role": "user", "content": f"Your answer was invalid ({error}). "
-                                                           "Answer again with the JSON object only."}]
+        messages = retry_messages(messages, text, error)
     return None, log
+
+
+def parse_json(text, validate):
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        ans = json.loads(m.group(0)) if m else None
+        error = validate(ans) if isinstance(ans, dict) else "no JSON object found"
+    except json.JSONDecodeError as e:
+        ans, error = None, f"invalid JSON: {e}"
+    return (ans if not error else None), error
+
+
+def retry_messages(messages, text, error):
+    return messages + [{"role": "assistant", "content": text},
+                       {"role": "user", "content": f"Your answer was invalid ({error}). Answer again with the JSON object only."}]
+
+
+def ask_json_batch(generate, messages_list, validates, max_retries=1, batch_size=5):
+    """ask_json 을 여러 질문에 대해 한 번에 한다. 첫 시도는 generate.batch 로 동시에 생성하고, 형식이 틀린 것만 하나씩 다시 묻는다.
+
+    greedy 디코딩이라 질문마다 ask_json 을 따로 부른 것과 같은 답이 나와야 한다 (패딩에 따른 수치 차이만 있음).
+    """
+    texts = []
+    for i in range(0, len(messages_list), batch_size):
+        texts += generate.batch(messages_list[i:i + batch_size])
+    out = []
+    for messages, validate, text in zip(messages_list, validates, texts):
+        ans, error = parse_json(text, validate)
+        log = [{"attempt": 0, "output": text, "error": error}]
+        if error and max_retries:
+            ans, more = ask_json(generate, retry_messages(messages, text, error), validate, max_retries - 1)
+            log += [{**x, "attempt": x["attempt"] + 1} for x in more]
+        out.append((ans, log))
+    return out
 
 
 def dish_lines(recipe):
@@ -312,16 +341,19 @@ def tokens(text):
     return out
 
 
-def keyword_rank(query, fndds, idf, k):
-    """IDF 가중 토큰 겹침(쿼리 기준 recall) + 문자열 유사도 보정으로 FNDDS 순위를 매긴다."""
+def keyword_rank(query, fndds, idf, k, desc_tokens=None):
+    """IDF 가중 토큰 겹침(쿼리 기준 recall) + 문자열 유사도 보정으로 FNDDS 순위를 매긴다.
+
+    desc_tokens: FNDDS 이름별 토큰 집합을 미리 계산해 두면 넘긴다 (실행 시 속도).
+    """
     q = set(tokens(query))
     if not q:
         return []
     unseen = math.log(len(fndds))  # FNDDS 에 없는 토큰도 분모에는 포함
     q_weight = sum(idf.get(t, unseen) for t in q)
     scored = []
-    for fdc_id, desc in fndds:
-        overlap = sum(idf.get(t, 0) for t in q & set(tokens(desc))) / q_weight
+    for j, (fdc_id, desc) in enumerate(fndds):
+        overlap = sum(idf.get(t, 0) for t in q & (desc_tokens[j] if desc_tokens else set(tokens(desc)))) / q_weight
         if overlap == 0:
             continue
         sim = SequenceMatcher(None, query.lower(), desc.lower()).ratio()
@@ -343,6 +375,71 @@ def diversify(order, descriptions, k, per_head):
     return out
 
 
+class FnddsIndex:
+    """FNDDS 검색 색인: 임베딩 모델, FNDDS 이름·구성 재료 임베딩, 키워드 IDF, (선택) 재순위화 모델을 한 번만 준비한다.
+
+    cache 를 주면 FNDDS 임베딩을 그 파일에 저장해 두고 다음부터 읽기만 한다 (실행 시 지연 시간을 줄이려는 것).
+    half 이면 임베딩·재순위화 모델을 fp16 으로 올린다. VLM 과 같은 24GB GPU 에 함께 올릴 때 fp32 로는 메모리가 모자랐다.
+    """
+
+    def __init__(self, model_name=EMBED_MODEL, rerank=False, cache=None, half=False):
+        import torch
+        from sentence_transformers import SentenceTransformer
+
+        docs = read_csv(FNDDS_RECIPES)
+        self.fndds = [(r["fdc_id"], r["description"]) for r in docs]
+        self.descriptions = [d for _, d in self.fndds]
+        self.position = {fdc_id: i for i, (fdc_id, _) in enumerate(self.fndds)}
+        self.doc_texts = [f'{r["description"]}. Ingredients: {r["ingredients"]}' for r in docs]
+        self.desc_tokens = [set(tokens(d)) for d in self.descriptions]
+        df = Counter(t for d in self.desc_tokens for t in d)
+        self.idf = {t: math.log(len(self.fndds) / c) for t, c in df.items()}
+
+        dtype = {"model_kwargs": {"torch_dtype": torch.float16}} if half else {}
+        self.model = SentenceTransformer(model_name, **dtype)
+        if cache and Path(cache).exists():
+            self.name_emb, self.recipe_emb = (x.to(self.model.device, torch.float16 if half else torch.float32)
+                                              for x in torch.load(cache))
+        else:
+            self.name_emb, self.recipe_emb = self.encode(self.descriptions), self.encode(self.doc_texts)
+            if cache:
+                torch.save((self.name_emb.cpu(), self.recipe_emb.cpu()), cache)
+        self.reranker = None
+        if rerank:
+            from sentence_transformers import CrossEncoder
+            self.reranker = CrossEncoder(RERANK_MODEL, max_length=512, **dtype)
+
+    def encode(self, texts):
+        return self.model.encode(texts, batch_size=256, normalize_embeddings=True, convert_to_tensor=True)
+
+    def candidates(self, r, k, per_head=6, rerank_pool=80, keep_rrf=0):
+        """음식(레시피) 하나 → 후보 [(FNDDS 순번, 점수)] top-k. 순위표는 retrieve 의 설명과 같다."""
+        with_ingredients = f'{r["name"]}. Ingredients: {", ".join(r["ingredients"][:6])}'
+        queries = [r["name"], with_ingredients] + r["rewrites"]
+        rankings = (self.encode(queries) @ self.name_emb.T).topk(DEPTH, dim=1).indices.tolist()
+        rankings += (self.encode([with_ingredients]) @ self.recipe_emb.T).topk(DEPTH, dim=1).indices.tolist()
+        for text in [r["name"]] + r["rewrites"]:
+            rankings.append([self.position[fdc_id] for _, fdc_id, _ in
+                             keyword_rank(text, self.fndds, self.idf, DEPTH, self.desc_tokens)])
+
+        score = defaultdict(float)
+        for ranking in rankings:
+            for rk, i in enumerate(ranking):
+                score[i] += 1 / (RRF_K + rk)
+        order = sorted(score, key=lambda i: -score[i])
+        if self.reranker:
+            pool = diversify(order, self.descriptions, rerank_pool, per_head)
+            query = f'{r["name"]}. Ingredients: {", ".join(r["ingredients"])}'
+            relevance = self.reranker.predict([(query, self.doc_texts[i]) for i in pool], batch_size=32)
+            rrf_top = diversify(order, self.descriptions, keep_rrf, per_head) if keep_rrf else []
+            score = {i: float(s) for i, s in zip(pool, relevance)}
+            reranked = sorted(pool, key=lambda i: -score[i])
+            kept = set(rrf_top)
+            order = rrf_top + [i for i in reranked if i not in kept][:max(k - len(rrf_top), 0)]
+            order = sorted(order, key=lambda i: -score.get(i, -1e9))  # 출력 순서는 재순위화 점수
+        return [(i, score[i]) for i in diversify(order, self.descriptions, k, per_head)]
+
+
 def retrieve(out=CANDIDATES, model_name=EMBED_MODEL, k=30, per_head=6, rewrites=QUERY_REWRITES,
              rerank=False, rerank_pool=80, keep_rrf=0, items=None):
     """레시피마다 여러 순위표를 RRF(각 순위표에서 1/(60+순위) 합산)로 합쳐 후보 top-k 를 뽑는다.
@@ -356,53 +453,13 @@ def retrieve(out=CANDIDATES, model_name=EMBED_MODEL, k=30, per_head=6, rewrites=
     크로스 인코더는 (레시피 이름+식재료, FNDDS 이름+구성 재료) 쌍을 함께 읽어 관련도를 매긴다.
     정답 영양값은 쓰지 않는다.
     """
-    from sentence_transformers import SentenceTransformer
-
-    docs = read_csv(FNDDS_RECIPES)
-    fndds = [(r["fdc_id"], r["description"]) for r in docs]
-    descriptions = [d for _, d in fndds]
-    position = {fdc_id: i for i, (fdc_id, _) in enumerate(fndds)}
+    index = FnddsIndex(model_name, rerank)
     recipes = load_recipes(rewrites, items)
-
-    df = Counter(t for d in descriptions for t in set(tokens(d)))
-    idf = {t: math.log(len(fndds) / c) for t, c in df.items()}
-
-    model = SentenceTransformer(model_name)
-    encode = lambda texts: model.encode(texts, batch_size=256, normalize_embeddings=True, convert_to_tensor=True)
-    name_emb = encode(descriptions)
-    doc_texts = [f'{r["description"]}. Ingredients: {r["ingredients"]}' for r in docs]
-    recipe_emb = encode(doc_texts)
-    if rerank:
-        from sentence_transformers import CrossEncoder
-        reranker = CrossEncoder(RERANK_MODEL, max_length=512)
-
     rows = []
     for key, r in recipes.items():
-        with_ingredients = f'{r["name"]}. Ingredients: {", ".join(r["ingredients"][:6])}'
-        queries = [r["name"], with_ingredients] + r["rewrites"]
-        rankings = (encode(queries) @ name_emb.T).topk(DEPTH, dim=1).indices.tolist()
-        rankings += (encode([with_ingredients]) @ recipe_emb.T).topk(DEPTH, dim=1).indices.tolist()
-        for text in [r["name"]] + r["rewrites"]:
-            rankings.append([position[fdc_id] for _, fdc_id, _ in keyword_rank(text, fndds, idf, DEPTH)])
-
-        score = defaultdict(float)
-        for ranking in rankings:
-            for rk, i in enumerate(ranking):
-                score[i] += 1 / (RRF_K + rk)
-        order = sorted(score, key=lambda i: -score[i])
-        if rerank:
-            pool = diversify(order, descriptions, rerank_pool, per_head)
-            query = f'{r["name"]}. Ingredients: {", ".join(r["ingredients"])}'
-            relevance = reranker.predict([(query, doc_texts[i]) for i in pool], batch_size=32)
-            rrf_top = diversify(order, descriptions, keep_rrf, per_head) if keep_rrf else []
-            score = {i: float(s) for i, s in zip(pool, relevance)}
-            reranked = sorted(pool, key=lambda i: -score[i])
-            kept = set(rrf_top)
-            order = rrf_top + [i for i in reranked if i not in kept][:max(k - len(rrf_top), 0)]
-            order = sorted(order, key=lambda i: -score.get(i, -1e9))  # 출력 순서는 재순위화 점수
-        for rk, i in enumerate(diversify(order, descriptions, k, per_head), 1):
-            rows.append([key, r["name"], "; ".join(r["ingredients"]), rk, round(score[i], 4),
-                         fndds[i][0], descriptions[i]])
+        for rk, (i, s) in enumerate(index.candidates(r, k, per_head, rerank_pool, keep_rrf), 1):
+            rows.append([key, r["name"], "; ".join(r["ingredients"]), rk, round(s, 4),
+                         index.fndds[i][0], index.descriptions[i]])
     write_csv(out, ["recipe_key", "recipe_name", "ingredients", "rank", "rrf_score", "fdc_id", "description"], rows)
     print(f"wrote {out} ({len(recipes)} recipes x top-{k})")
 
@@ -513,8 +570,6 @@ def llm_match(out=MAPPING_SELECT, model_name=SELECT_MODEL, top=30, runs=5, seed=
     none_policy="keep" 이면 다수결이 none 일 때 표를 받은 후보 중 최다 득표, 없으면 검색 1위를 쓴다 (confidence low).
     검토 단계 없이 쓸 때를 위한 것으로, llm-review 의 --none-policy keep 과 같은 이유다.
     """
-    import random
-
     candidates = load_candidates(top, candidates_path)
     ingredients = fndds_ingredients()
     recipes = load_recipes(items=items)
@@ -523,46 +578,66 @@ def llm_match(out=MAPPING_SELECT, model_name=SELECT_MODEL, top=30, runs=5, seed=
 
     rows, log = [], []
     for key, r in recipes.items():
-        cands = candidates[key]
-        votes = []  # (fdc_id 또는 "", match_type, reason)
-        for run in range(runs):
-            order = list(range(len(cands)))
-            random.Random(f"{seed}-{key}-{run}").shuffle(order)
-            shown = [cands[i] for i in order]
-            text = "\n".join(dish_lines(r) + candidate_lines(shown, ingredients))
-            ans, attempts = ask_json(generate, [{"role": "system", "content": system},
-                                                {"role": "user", "content": photo_content(r, text) if vlm else text}],
-                                     validate_selection(len(shown)))
-            log.append({"recipe_key": key, "run": run, "order": order, "attempts": attempts})
-            if ans:
-                fdc_id = shown[ans["choice"] - 1][0] if ans["choice"] else ""
-                votes.append((fdc_id, ans["match_type"], ans.get("reason", "")))
-
-        if not votes:
-            rows.append([key, r["name"], "", "", "none", "low", "LLM output invalid in every run", 0, ""])
-            continue
-        tally = Counter(v[0] for v in votes)
-        rank = {fdc_id: i for i, (fdc_id, _) in enumerate(cands)}
-        # 동점이면 검색 순위가 높은 후보, none("")은 동점에서 가장 뒤
-        winner = max(tally, key=lambda f: (tally[f], -rank.get(f, len(cands))))
-        fallback = ""
-        if winner == "" and none_policy == "keep" and cands:
-            voted = [f for f in tally if f]
-            winner = max(voted, key=lambda f: (tally[f], -rank[f])) if voted else cands[0][0]
-            fallback = "선택 다수결이 none → 표를 받은 후보 중 최다 득표 유지" if voted else "선택 다수결이 none → 검색 1위 유지"
-        winner_votes = [v for v in votes if v[0] == winner]
-        match_type = Counter(v[1] for v in winner_votes).most_common(1)[0][0] if winner_votes else "approx"
-        share = round(tally[winner] / runs, 2)
-        desc = dict(cands).get(winner, "")
-        confidence = "low" if fallback else vote_confidence(share)
-        reason = (f"{fallback}. " if fallback else "") + (winner_votes[0][2] if winner_votes else "")
-        rows.append([key, r["name"], winner, desc, "approx" if fallback else match_type, confidence, reason,
-                     share, json.dumps(dict(tally))])
-        print(f'{key} {r["name"]} -> {desc or "(none)"} [{match_type}, votes {share}]', flush=True)
+        row, entries = vote_select(generate, key, r, candidates[key], system, ingredients, runs, seed, vlm, none_policy,
+                                   use_batch=False)
+        rows.append(row)
+        log += entries
+        print(f'{key} {r["name"]} -> {row[3] or "(none)"} [{row[4]}, votes {row[7]}]', flush=True)
 
     write_csv(out, MAPPING_COLUMNS + ["vote_share", "votes"], rows)
     write_jsonl(Path(out).with_suffix(".jsonl"), log)
     print(f"wrote {out}")
+
+
+def vote_select(generate, key, r, cands, system, ingredients, runs=5, seed=0, vlm=False, none_policy="none",
+                use_batch=True, batch_size=5):
+    """음식(레시피) 하나: 후보 순서를 섞어 runs 번 고르고 다수결 → (매핑 행, 로그). llm_match 와 meal_fast 가 함께 쓴다.
+
+    use_batch 이고 generate 에 batch 가 있으면 runs 번의 질문을 한 번에 생성한다 (같은 답, 더 빠름).
+    """
+    import random
+
+    shown_list, messages_list, orders = [], [], []
+    for run in range(runs):
+        order = list(range(len(cands)))
+        random.Random(f"{seed}-{key}-{run}").shuffle(order)
+        shown = [cands[i] for i in order]
+        text = "\n".join(dish_lines(r) + candidate_lines(shown, ingredients))
+        orders.append(order)
+        shown_list.append(shown)
+        messages_list.append([{"role": "system", "content": system},
+                              {"role": "user", "content": photo_content(r, text) if vlm else text}])
+    validates = [validate_selection(len(s)) for s in shown_list]
+    if use_batch and hasattr(generate, "batch"):
+        answers = ask_json_batch(generate, messages_list, validates, batch_size=batch_size)
+    else:
+        answers = [ask_json(generate, m, v) for m, v in zip(messages_list, validates)]
+
+    votes, log = [], []  # votes: (fdc_id 또는 "", match_type, reason)
+    for run, (shown, order, (ans, attempts)) in enumerate(zip(shown_list, orders, answers)):
+        log.append({"recipe_key": key, "run": run, "order": order, "attempts": attempts})
+        if ans:
+            fdc_id = shown[ans["choice"] - 1][0] if ans["choice"] else ""
+            votes.append((fdc_id, ans["match_type"], ans.get("reason", "")))
+    if not votes:
+        return [key, r["name"], "", "", "none", "low", "LLM output invalid in every run", 0, ""], log
+    tally = Counter(v[0] for v in votes)
+    rank = {fdc_id: i for i, (fdc_id, _) in enumerate(cands)}
+    # 동점이면 검색 순위가 높은 후보, none("")은 동점에서 가장 뒤
+    winner = max(tally, key=lambda f: (tally[f], -rank.get(f, len(cands))))
+    fallback = ""
+    if winner == "" and none_policy == "keep" and cands:
+        voted = [f for f in tally if f]
+        winner = max(voted, key=lambda f: (tally[f], -rank[f])) if voted else cands[0][0]
+        fallback = "선택 다수결이 none → 표를 받은 후보 중 최다 득표 유지" if voted else "선택 다수결이 none → 검색 1위 유지"
+    winner_votes = [v for v in votes if v[0] == winner]
+    match_type = Counter(v[1] for v in winner_votes).most_common(1)[0][0] if winner_votes else "approx"
+    share = round(tally[winner] / runs, 2)
+    desc = dict(cands).get(winner, "")
+    confidence = "low" if fallback else vote_confidence(share)
+    reason = (f"{fallback}. " if fallback else "") + (winner_votes[0][2] if winner_votes else "")
+    return [key, r["name"], winner, desc, "approx" if fallback else match_type, confidence, reason,
+            share, json.dumps(dict(tally))], log
 
 
 def review_prompt(rules):
@@ -808,8 +883,35 @@ VLM_PROMPT_V9 = VLM_PROMPT_V8.replace(
     "the can, bottle, carton or bag (the text may be Chinese, Korean or Japanese) and the color of the drink. "
     "Use a general name only when the photos do not show more.")
 assert VLM_PROMPT_V9 != VLM_PROMPT_V8
+# fast: v8 의 짧은 판. 답 길이가 인식 시간의 대부분이라 재료는 3개, FNDDS 식 설명은 1개, 조리법은 뺀다.
+VLM_PROMPT_FAST = """These are frames from smart glasses worn by one person during a meal, in time order. List the foods and drinks of this meal that are clearly visible in the photos, including food in someone's hand, on plates or in bowls, and drinks in cups, cans or bottles. List at most 10 items, the most prominent first, and each kind of food only once.
+Do not list sauces, condiments, dips or seasonings (e.g. soy sauce, mustard, salad dressing, salt) as separate items. Toppings and garnish belong to their dish.
+Name each food as specifically as the photos allow (what kind of soup, noodles, snack, drink, meat or bread it is).
+For each item give: name; components: up to 3 main visible ingredients; description: one short description in the style of the USDA FNDDS food database (e.g. "Chicken noodle soup, home recipe"); confidence: 0.0-1.0 that this food is really in the photos.
+Answer only JSON: {"foods": [{"name": "...", "components": ["..."], "description": "...", "confidence": 0.0}]}"""
+# names: 이름과 확신도만 짧게. 답을 쓰는 속도가 초당 약 20토큰이라, v8 의 긴 답(250~400토큰)이 인식 시간의 대부분이었다.
+VLM_PROMPT_NAMES = """These are frames from smart glasses worn by one person during a meal, in time order. List the foods and drinks of this meal that are clearly visible in the photos, including food in someone's hand, on plates or in bowls, and drinks in cups, cans or bottles. List at most 8 items, the most prominent first, and each kind of food only once.
+Do not list sauces, condiments, dips or seasonings (e.g. soy sauce, mustard, salad dressing, salt) as separate items. Toppings and garnish belong to their dish.
+Name each food as specifically as the photos allow (what kind of soup, noodles, snack, drink, meat or bread it is), and give your confidence (0.0-1.0) that it is really in the photos.
+Answer only JSON: {"foods": [["<name>", <confidence>], ...]}"""
+# names2: names 는 이름이 일반적("cup", "drink")이고 확신도를 거의 다 1.0 으로 답해 정확도가 떨어졌다.
+# v8 의 구체성 예시를 되살리고, 그릇·컵 같은 용기 이름을 막고, 확신도 구간을 준다.
+VLM_PROMPT_NAMES2 = """These are frames from smart glasses worn by one person during a meal, in time order. List the foods and drinks of this meal that are clearly visible in the photos, including food in someone's hand, on plates or in bowls, and drinks in cups, cans or bottles. List at most 8 items, the most prominent first, and each kind of food only once.
+Do not list sauces, condiments, dips or seasonings (e.g. soy sauce, mustard, salad dressing, salt) as separate items. Toppings and garnish belong to their dish. Name the food or drink itself, never the container (not "cup", "bowl", "plate", "bottle" or "can").
+Look closely before naming a food: name it as specifically as the photos allow, judging from its color, contents, shape and packaging (e.g. 'chicken noodle soup' rather than 'soup', 'tortilla chips' rather than 'snack', 'orange juice' rather than 'drink'). Use a general name only when the photos do not show more.
+Confidence that the food is really in the photos: 0.9-1.0 if clearly visible and identifiable, 0.5-0.8 if partly visible or its kind is uncertain, below 0.5 if you are guessing.
+Answer only JSON: {"foods": [["<name>", <confidence>], ...]}"""
 VLM_PROMPTS = {"v3": VLM_PROMPT_V3, "v4": VLM_PROMPT_V4, "v5": VLM_PROMPT_V5, "v6": VLM_PROMPT_V6, "v8": VLM_PROMPT_V8,
-               "v9": VLM_PROMPT_V9}
+               "v9": VLM_PROMPT_V9, "fast": VLM_PROMPT_FAST, "names": VLM_PROMPT_NAMES, "names2": VLM_PROMPT_NAMES2}
+
+
+def normalize_foods(ans):
+    """names 프롬프트의 [[이름, 확신도], ...] 를 다른 프롬프트와 같은 [{"name", "confidence"}] 형식으로 바꾼다."""
+    foods = ans.get("foods") if isinstance(ans, dict) else None
+    if isinstance(foods, list) and foods and all(isinstance(f, list) for f in foods):
+        ans["foods"] = [{"name": f[0], "confidence": f[1] if len(f) > 1 and isinstance(f[1], (int, float)) else 1.0}
+                        for f in foods if f and isinstance(f[0], str)]
+    return ans
 
 
 def meal_sets(root=MEAL_SETS):
@@ -844,19 +946,112 @@ def load_vlm(model_name=VLM_MODEL, quantize="none", gpu=0, max_new_tokens=600):
                                                         quantization_config=quantization(quantize),
                                                         device_map={"": gpu}).eval()
 
-    def generate(messages, max_new_tokens=max_new_tokens):
-        messages = [{**m, "content": [{"type": "text", "text": m["content"]}]} if isinstance(m["content"], str) else m
-                    for m in messages]
-        inputs = processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, return_dict=True,
-                                               return_tensors="pt").to(model.device, dtype=torch.bfloat16)
-        with torch.no_grad():
-            output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-        return processor.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+    from transformers import StoppingCriteria, StoppingCriteriaList
 
+    def as_parts(messages):
+        return [{**m, "content": [{"type": "text", "text": m["content"]}]} if isinstance(m["content"], str) else m
+                for m in messages]
+
+    class RepeatStop(StoppingCriteria):
+        """같은 "name" 이 세 번째 나오면 멈춘다. 8B VLM 이 목록 상한까지 같은 항목을 반복하는 경우 시간을 아낀다."""
+
+        def __init__(self, start):
+            self.start, self.stopped = start, False
+
+        def __call__(self, input_ids, scores, **kwargs):
+            if (input_ids.shape[1] - self.start) % 8:
+                return False
+            names = re.findall(r'"name"\s*:\s*"([^"]+)"', processor.decode(input_ids[0, self.start:], skip_special_tokens=True))
+            self.stopped = any(c >= 3 for c in Counter(n.strip().lower() for n in names).values())
+            return self.stopped
+
+    def generate(messages, max_new_tokens=max_new_tokens, stop_on_repeat=False):
+        inputs = processor.apply_chat_template(as_parts(messages), tokenize=True, add_generation_prompt=True,
+                                               return_dict=True, return_tensors="pt").to(model.device, dtype=torch.bfloat16)
+        stop = RepeatStop(inputs["input_ids"].shape[1]) if stop_on_repeat else None
+        with torch.no_grad():
+            output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                                    stopping_criteria=StoppingCriteriaList([stop]) if stop else None)
+        text = processor.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        if stop and stop.stopped:  # 반복에서 끊긴 답: 완성된 항목만 모아 JSON 을 닫는다
+            text = '{"foods": [' + ", ".join(re.findall(r"\{[^{}]*\}", text.split("[", 1)[-1])) + "]}"
+        return text
+
+    def batch(messages_list, max_new_tokens=max_new_tokens):
+        """여러 질문을 한 번에 생성한다 (왼쪽 패딩). 메모리가 모자라면 반으로 나눠 다시 한다.
+
+        다시 시도는 except 블록 밖에서 한다. 블록 안에서 하면 실패한 시도의 텐서를 예외가 붙잡고 있어 메모리가 풀리지 않는다.
+        """
+        if not messages_list:
+            return []
+        try:
+            processor.tokenizer.padding_side = "left"
+            inputs = processor.apply_chat_template([as_parts(m) for m in messages_list], tokenize=True,
+                                                   add_generation_prompt=True, return_dict=True, return_tensors="pt",
+                                                   padding=True).to(model.device, dtype=torch.bfloat16)
+            with torch.no_grad():
+                output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+            return processor.batch_decode(output[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        except torch.OutOfMemoryError:
+            if len(messages_list) == 1:
+                raise
+        inputs = output = None
+        torch.cuda.empty_cache()
+        half = len(messages_list) // 2
+        print(f"[batch] out of memory with {len(messages_list)} prompts, splitting", flush=True)
+        return batch(messages_list[:half], max_new_tokens) + batch(messages_list[half:], max_new_tokens)
+
+    def score(system, images, texts, labels, reuse_prefix=True):
+        """같은 system·사진에 뒷부분(texts)만 다른 질문들 → 질문마다 답 첫 토큰이 labels 중 각 기호일 확률 (labels 끼리 정규화).
+
+        답을 생성하지 않고 입력을 한 번 읽어 확률만 본다 (logits_to_keep=1: 마지막 위치만. 전체 위치의 어휘 점수는 수 GB). reuse_prefix 이면 system 과 사진까지(마지막 <|vision_end|>)를
+        한 번만 계산하고 그 KV 캐시를 질문마다 재사용한다. Qwen3-VL 은 사진 토큰 위치가 3차원(M-RoPE)이라
+        전체 문장의 위치 값을 get_rope_index 로 구해 앞·뒤 부분에 나눠 넘긴다.
+        """
+        label_ids = [processor.tokenizer.convert_tokens_to_ids(x) for x in labels]
+        vision_end = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+        encoded = [processor.apply_chat_template(
+            as_parts([{"role": "system", "content": system},
+                      {"role": "user", "content": [{"type": "image", "image": im} for im in images] + [{"type": "text", "text": x}]}]),
+            tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt").to(model.device, dtype=torch.bfloat16)
+            for x in texts]
+        out = []
+        with torch.no_grad():
+            if not reuse_prefix:
+                for e in encoded:
+                    logits = model(**e, logits_to_keep=1).logits[0, -1]
+                    out.append(torch.softmax(logits[label_ids].float(), -1).tolist())
+                return out
+            ids0 = encoded[0]["input_ids"][0]
+            b = int((ids0 == vision_end).nonzero().max()) + 1
+            for e in encoded[1:]:
+                assert torch.equal(e["input_ids"][0, :b], ids0[:b]), "prefix differs between questions"
+            e0 = encoded[0]
+            pos0, _ = model.model.get_rope_index(e0["input_ids"], mm_token_type_ids=e0["mm_token_type_ids"],
+                                                 image_grid_thw=e0["image_grid_thw"], attention_mask=e0["attention_mask"])
+            from transformers import DynamicCache
+            cache = DynamicCache(config=model.config)
+            model(input_ids=e0["input_ids"][:, :b], attention_mask=e0["attention_mask"][:, :b], position_ids=pos0[:, :, :b],
+                  pixel_values=e0["pixel_values"], image_grid_thw=e0["image_grid_thw"],
+                  mm_token_type_ids=e0["mm_token_type_ids"][:, :b], past_key_values=cache, use_cache=True, logits_to_keep=1)
+            for e in encoded:
+                pos, _ = model.model.get_rope_index(e["input_ids"], mm_token_type_ids=e["mm_token_type_ids"],
+                                                    image_grid_thw=e["image_grid_thw"], attention_mask=e["attention_mask"])
+                n = e["input_ids"].shape[1]
+                logits = model(input_ids=e["input_ids"][:, b:], attention_mask=e["attention_mask"], position_ids=pos[:, :, b:],
+                               past_key_values=cache, use_cache=True,
+                               cache_position=torch.arange(b, n, device=model.device), logits_to_keep=1).logits[0, -1]
+                cache.crop(b - n)  # 뒷부분(n - b 토큰)을 지워 앞부분만 남긴다 (이 버전은 지울 개수를 음수로 받음)
+                out.append(torch.softmax(logits[label_ids].float(), -1).tolist())
+        return out
+
+    generate.batch = batch
+    generate.score = score
     return generate
 
 
 def validate_foods(ans):
+    normalize_foods(ans)
     foods = ans.get("foods")
     if not isinstance(foods, list):
         return "foods must be a list"
@@ -1043,7 +1238,7 @@ def load_meal_items(path):
             cooking = f.get("cooking", "")
             items[f'{meal["set"]}#{f.get("index", i)}'] = {
                 "name": f["name"], "ingredients": [c for c in f.get("components", []) if isinstance(c, str)],
-                "rewrites": [d for d in f.get("descriptions", []) if isinstance(d, str)],
+                "rewrites": [d for d in f.get("descriptions", []) + [f.get("description")] if isinstance(d, str) and d],
                 "cooking": "" if cooking in ("", "unknown") else cooking,
                 "images": meal["frames"], "grams": f.get("grams", 0)}
     return items
@@ -1215,6 +1410,189 @@ def vlm_judge(mappings, out_dir=RESULTS / "meal" / "judge", model_name=VLM_JUDGE
     with open(Path(out_dir) / "summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+# ------------------------------------------------------------- meal-fast (실행 시 경로)
+# 모델을 한 번 띄워 두고 식사마다: 인식 1번 → 메모리 안에서 검색 → 식사의 모든 음식을 한 번에 선택 (VLM 호출 2번).
+# llm-match --vlm 은 음식마다 5번 다수결이라 음식 4개 식사에 VLM 을 20번 불렀다.
+
+BATCH_SELECT_PROMPT = f"""You map the foods of a meal to entries of the USDA FNDDS food database. You see the photos of the meal
+(smart-glasses frames from the eater's point of view). Below are the foods another model found in the photos, each with a numbered
+list of FNDDS candidates (FNDDS name [its main recipe ingredients]). The food names may be too general or partly wrong: look at the
+photos to decide what each food really is, and choose the best candidate for each food.
+
+{RULES_V2}
+
+Answer with one JSON object only, one entry per food number: {{"choices": {{"1": <candidate number or 0>, "2": ...}}}}"""
+
+
+def validate_batch(n_candidates):
+    def validate(ans):
+        c = ans.get("choices")
+        if not isinstance(c, dict) or set(c) != {str(i) for i in range(1, len(n_candidates) + 1)}:
+            return f"choices must have exactly the keys 1..{len(n_candidates)} (food numbers, as strings)"
+        for key, n in zip(c, n_candidates):
+            if not isinstance(c[key], int) or not 0 <= c[key] <= n_candidates[int(key) - 1]:
+                return f"choice for food {key} must be an integer from 0 to {n_candidates[int(key) - 1]}"
+        return None
+    return validate
+
+
+SCORE_LABELS = [chr(c) for c in range(ord("A"), ord("Z") + 1)] + [chr(c) for c in range(ord("a"), ord("z") + 1)]
+
+
+def score_rules(rules):
+    """판단 규칙에서 생성용 문장(0 고르기, reason, match_type)을 빼서 기호 하나만 답하는 점수 선택에 맞춘다."""
+    rules = rules.replace("Choose 0 when no candidate has the same dish type AND the same main components.",
+                          "If no candidate fits well, choose the closest one.")
+    rules = rules.replace(" and mention the other in the reason", "")
+    rules = rules.replace("Choose only from the numbered candidates.", "Choose only from the lettered candidates.")
+    return rules.split("\n\nmatch_type:")[0]
+
+
+def score_select_prompt(rules):
+    return f"""You map a food seen in photos of a meal to the single best matching entry of the USDA FNDDS food database.
+You are given the food name and a lettered list of FNDDS candidates (in random order), each with the main ingredients of its
+FNDDS recipe. Compare ingredients, not only names.
+{PHOTO_NOTE}
+{score_rules(rules)}
+
+Answer with the letter of the best candidate only."""
+
+
+def score_select(generate, foods, cands, frames, ingredients, runs=3, seed=0, reuse_prefix=True):
+    """식사의 음식마다 후보 순서를 섞어 runs 번, 답 기호의 확률을 읽어 평균 → 가장 높은 후보. 생성은 하지 않는다.
+
+    확신도는 평균 확률: 0.8 이상 high, 0.6 이상 medium, 그 외 low (vote_share 열에 평균 확률을 쓴다).
+    """
+    import random
+    from PIL import Image
+
+    images = [Image.open(f).convert("RGB") for f in frames]
+    system = score_select_prompt(RULES_V2)
+    texts, index = [], []  # index: (음식 번호, 보여 준 후보 순서)
+    for n, ((key, r), cs) in enumerate(zip(foods, cands)):
+        for run in range(runs):
+            order = list(range(len(cs)))
+            random.Random(f"{seed}-{key}-{run}").shuffle(order)
+            lines = dish_lines(r) + ["Candidates (FNDDS name [its main recipe ingredients]):"] + [
+                f"{SCORE_LABELS[j]}. {cs[i][1]} [{ingredients.get(cs[i][0], '')}]" for j, i in enumerate(order)]
+            texts.append("\n".join(lines))
+            index.append((n, order))
+    probs = generate.score(system, images, texts, SCORE_LABELS[:max(len(c) for c in cands)], reuse_prefix) if texts else []
+    rows = []
+    for n, ((key, r), cs) in enumerate(zip(foods, cands)):
+        total = [0.0] * len(cs)
+        for (m, order), p in zip(index, probs):
+            if m == n:
+                for j, i in enumerate(order):
+                    total[i] += p[j] / runs
+        best = max(range(len(cs)), key=lambda i: (total[i], -i))
+        share = round(total[best], 3)
+        rows.append([key, r["name"], cs[best][0], cs[best][1], "approx", vote_confidence(share), "", share,
+                     json.dumps({cs[i][0]: round(total[i], 3) for i in sorted(range(len(cs)), key=lambda i: -total[i])[:3]})])
+    return rows
+
+
+def meal_fast(out_dir, prompt="v8", top=40, min_confidence=0.8, model_name=VLM_MODEL, quantize="none", gpu=0,
+              root=MEAL_SETS, items=None, select="score", stop_on_repeat=True, vote_batch=5, score_runs=3):
+    """실행 시 경로: 모델을 한 번 띄워 두고 식사마다 인식 → 검색 → 선택. 단계별 시간을 잰다.
+
+    기본값은 현재 설정(v8 인식 + meal-filter + 검색 40개 + 음식마다 5회 다수결, 규칙 v2, none-policy keep)과 같은 판단이고,
+    계산만 빠르게 한다: 모델 상주, FNDDS 임베딩 캐시(data/fndds_embeddings.pt), 5회 다수결을 동시 생성(generate.batch),
+    인식에서 같은 이름이 세 번째 나오면 생성 중단(stop_on_repeat. 반복 항목은 어차피 meal-filter 가 뺀다).
+    - items 를 주면 인식은 건너뛰고 그 결과를 쓴다
+    - select="batch": 식사의 모든 음식 × 후보 top 개를 한 번에 보여 주고 번호만 받는다 (VLM 1번. 더 빠르지만 재현율이 떨어졌다)
+    결과: <out_dir>/foods.json, map.csv (llm-match 와 같은 열), timing.csv (식사별 초)
+    """
+    import time
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    generate = load_vlm(model_name, quantize, gpu, max_new_tokens=900)
+    index = FnddsIndex(rerank=True, cache=DATA / "fndds_embeddings.pt", half=True)
+    ingredients = fndds_ingredients()
+    vote_system = select_prompt(RULES_V2, photos=True)
+    print(f"models loaded in {time.perf_counter() - t0:.1f}s", flush=True)
+    given = {m["set"]: m for m in json.loads(Path(items).read_text())} if items else {}
+
+    meals, rows, timing, log = [], [], [], []
+    for name, frames in meal_sets(root).items():
+        t = [time.perf_counter()]
+        if name in given:
+            meal = given[name]
+        else:
+            describe = lambda messages: generate(messages, max_new_tokens=300 if prompt.startswith("names") else 1500,
+                                                 stop_on_repeat=stop_on_repeat)  # v8 은 vlm-describe 와 같은 한도
+            ans, attempts = ask_json(describe, [{"role": "user", "content": photo_content({"images": frames},
+                                                                                         VLM_PROMPTS[prompt])}], validate_foods)
+            log.append({"set": name, "describe": attempts})
+            meal = {"set": name, "frames": frames, "foods": ans["foods"] if ans else []}
+        meal = filter_meal_foods([meal], min_confidence)[0]
+        meals.append(meal)
+        t.append(time.perf_counter())
+
+        foods = list(load_meal_items_from(meal).items())
+        cands = [[index.fndds[i] for i, _ in index.candidates(r, top)] for _, r in foods]
+        t.append(time.perf_counter())
+
+        if select == "score":
+            rows += score_select(generate, foods, cands, frames, ingredients, runs=score_runs) if foods else []
+            t.append(time.perf_counter())
+            timing.append([name, len(foods)] + [round(b - a, 2) for a, b in zip(t, t[1:])] + [round(t[-1] - t[0], 2)])
+            print(name, timing[-1][1:], "|", "; ".join(f"{r[1]} -> {r[3]} ({r[7]})" for r in rows[-len(foods):]) if foods else "",
+                  flush=True)
+            continue
+        if select == "vote":
+            for (key, r), cs in zip(foods, cands):
+                row, entries = vote_select(generate, key, r, cs, vote_system, ingredients, runs=5, seed=0, vlm=True,
+                                           none_policy="keep", batch_size=vote_batch)
+                rows.append(row)
+                log += entries
+            t.append(time.perf_counter())
+            timing.append([name, len(foods)] + [round(b - a, 2) for a, b in zip(t, t[1:])] + [round(t[-1] - t[0], 2)])
+            print(name, timing[-1][1:], "|", "; ".join(f"{r[1]} -> {r[3]}" for r in rows[-len(foods):]) if foods else "",
+                  flush=True)
+            continue
+        choices = {}
+        if foods:
+            lines = []
+            for n, ((_, r), cs) in enumerate(zip(foods, cands), 1):
+                lines += [f"Food {n}: " + " | ".join(dish_lines(r))] + [f"  {i}. {d} [{ingredients.get(f, '')}]"
+                                                                       for i, (f, d) in enumerate(cs, 1)]
+            ans, attempts = ask_json(generate, [{"role": "system", "content": BATCH_SELECT_PROMPT},
+                                                {"role": "user", "content": photo_content({"images": frames}, "\n".join(lines))}],
+                                     validate_batch([len(c) for c in cands]))
+            log.append({"set": name, "select": attempts})
+            choices = ans["choices"] if ans else {}
+        t.append(time.perf_counter())
+
+        for n, ((key, r), cs) in enumerate(zip(foods, cands), 1):
+            c = choices.get(str(n), 0)
+            fdc_id, desc = cs[c - 1] if c else (cs[0] if cs else ("", ""))
+            rows.append([key, r["name"], fdc_id, desc, "approx" if not c else "exact", "low" if not c else "medium",
+                         "선택 0 또는 출력 오류 → 검색 1위" if not c else "", "", json.dumps({"choice": c})])
+        timing.append([name, len(foods)] + [round(b - a, 2) for a, b in zip(t, t[1:])] + [round(t[-1] - t[0], 2)])
+        print(name, timing[-1][1:], "|", "; ".join(f"{r[1]} -> {r[3]}" for r in rows[-len(foods):]), flush=True)
+
+    (out_dir / "foods.json").write_text(json.dumps(meals, ensure_ascii=False, indent=1))
+    write_csv(out_dir / "map.csv", MAPPING_COLUMNS + ["vote_share", "votes"], rows)
+    write_csv(out_dir / "timing.csv", ["set", "n_foods", "describe_s", "retrieve_s", "select_s", "total_s"], timing)
+    write_jsonl(out_dir / "log.jsonl", log)
+    mean = lambda j: round(sum(x[j] for x in timing) / len(timing), 2)
+    print(f"mean seconds per meal: describe {mean(2)}, retrieve {mean(3)}, select {mean(4)}, total {mean(5)}")
+
+
+def load_meal_items_from(meal):
+    """식사 하나(dict) → load_meal_items 와 같은 음식 목록."""
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump([meal], f)
+    try:
+        return load_meal_items(f.name)
+    finally:
+        Path(f.name).unlink()
 
 
 # 평가 v2 (meal-eval): 심사 모델이 시스템 답을 보기 전에 사진만 보고 음식 목록(블라인드 기준)을 먼저 만든다.
@@ -1405,6 +1783,73 @@ def meal_gold_eval(mappings, gold, out_dir=RESULTS / "meal" / "gold_eval"):
               f'map {s["map_mean"]:.2f} e2e {s["end_to_end"]:.2f}')
     if unjudged:
         print("unjudged (정답표에 판정 추가 필요):", sorted(unjudged))
+
+
+def meal_rubric_eval(mappings, rubric, split, out_dir=RESULTS / "meal" / "rubric_eval", which="test", seed=0):
+    """블라인드 정답 규칙(rubric)으로 식사 매핑을 채점한다 (GPU 불필요).
+
+    rubric["sets"][세트] = [{"name", "required", "match": [[FNDDS 이름 정규식, 점수], ...]}, ...]. 규칙은 결과를 보기 전에 만든다.
+    매핑된 FNDDS 이름을 음식마다 규칙에 맞춰 가장 높은 점수의 음식에 대응시킨다. 어디에도 안 맞으면 사진에 없는 음식.
+    세트마다 precision(사진에 있는 음식 비율), recall(필수 음식 중 3점 이상으로 찾은 비율), 매핑 점수를 내고,
+    같은 식사(split)의 세트끼리 평균한 뒤 식사들을 평균한다. 식사를 다시 뽑는 부트스트랩으로 95% 구간을 낸다.
+    """
+    import random
+
+    rubric = json.loads(Path(rubric).read_text())["sets"]
+    meals = json.loads(Path(split).read_text())[which]
+    tables = {Path(m).parent.name if Path(m).stem == "map" else Path(m).stem: read_csv(m) for m in mappings}
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def judge(meal_set, desc):
+        best = None
+        for i, food in enumerate(rubric[meal_set]):
+            for pattern, score in food["match"]:
+                if re.search(pattern, desc, re.I) and (best is None or score > best[1]):
+                    best = (i, score)
+        return best
+
+    def mean(v):
+        v = [x for x in v if x is not None]
+        return sum(v) / len(v) if v else None
+
+    summary = {}
+    for tname, rows in tables.items():
+        by_set = defaultdict(list)
+        for r in rows:
+            by_set[r["recipe_key"].split("#")[0]].append(r)
+        per_set, out_rows = {}, []
+        for s, foods in rubric.items():
+            hits, scores, found = 0, [], {}
+            items = by_set.get(s, [])
+            for r in items:
+                j = judge(s, r["fndds_description"]) if r["fdc_id"] else None
+                out_rows.append([r["recipe_key"], r["recipe_name"], r["fdc_id"], r["fndds_description"],
+                                 foods[j[0]]["name"] if j else "(not in photos)", j[1] if j else ""])
+                if j:
+                    hits += 1
+                    scores.append(j[1])
+                    found[j[0]] = max(found.get(j[0], 0), j[1])
+            req = [i for i, f in enumerate(foods) if f["required"]]
+            per_set[s] = {"n": len(items), "precision": hits / len(items) if items else None,
+                          "recall": sum(found.get(i, 0) >= 3 for i in req) / len(req) if req else None,
+                          "map": mean(scores), "missed": [foods[i]["name"] for i in req if found.get(i, 0) < 3]}
+        write_csv(out_dir / f"{tname}.csv", ["recipe_key", "food", "fdc_id", "fndds_description", "gold_food", "score"], out_rows)
+        meal_scores = {m: {k: mean([per_set[s][k] for s in sets]) for k in ("precision", "recall", "map")}
+                       for m, sets in meals.items()}
+        rng = random.Random(seed)
+        names = list(meal_scores)
+        res = {"n_sets": len(rubric), "n_meals": len(names), "n_items": sum(v["n"] for v in per_set.values())}
+        for k in ("precision", "recall", "map"):
+            vals = [meal_scores[m][k] for m in names]
+            boots = sorted(mean([vals[rng.randrange(len(vals))] for _ in vals]) or 0 for _ in range(2000))
+            res[k] = round(mean(vals), 3)
+            res[f"{k}_ci95"] = [round(boots[50], 3), round(boots[1949], 3)]
+        res["per_set"] = per_set
+        summary[tname] = res
+        print(f'{tname:22} items {res["n_items"]:3} | P {res["precision"]:.3f} {res["precision_ci95"]} | '
+              f'R {res["recall"]:.3f} {res["recall_ci95"]} | map {res["map"]:.2f} {res["map_ci95"]}', flush=True)
+    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1))
 
 
 # ------------------------------------------------------- evaluate / compare
@@ -1688,10 +2133,32 @@ def main():
     llm_options(s, VLM_JUDGE_MODEL)
     s.set_defaults(quantize="4bit")
 
+    s = sub.add_parser("meal-fast", help="식사 사진 → FNDDS 매핑 (현재 설정: v8 인식 + 점수 선택). 모델 상주, 단계별 시간 측정")
+    s.add_argument("--out-dir", type=Path, required=True)
+    s.add_argument("--prompt", choices=sorted(VLM_PROMPTS), default="v8")
+    s.add_argument("--top", type=int, default=40, help="음식마다 보여 줄 후보 수")
+    s.add_argument("--select", choices=["vote", "batch", "score"], default="score",
+                   help="vote: 음식마다 5회 다수결(생성) / batch: 식사 전체를 한 번에 생성 / score: 생성 없이 답 기호 확률로 고름")
+    s.add_argument("--score-runs", type=int, default=3, help="score: 후보 순서를 섞어 확률을 평균할 횟수")
+    s.add_argument("--no-stop-on-repeat", action="store_true", help="인식에서 반복이 시작돼도 생성을 끊지 않음")
+    s.add_argument("--vote-batch", type=int, default=5, help="5회 다수결 중 한 번에 생성할 질문 수 (메모리가 모자라면 줄임)")
+    s.add_argument("--min-confidence", type=float, default=0.8)
+    s.add_argument("--items", type=Path, help="인식 결과를 주면 인식은 건너뜀 (선택 방식만 비교할 때)")
+    s.add_argument("--sets", type=Path, default=MEAL_SETS)
+    llm_options(s, VLM_MODEL)
+    s.set_defaults(quantize="none")
+
     s = sub.add_parser("meal-gold-eval", help="참고 정답표(gold JSON)로 식사 매핑 채점 (GPU 불필요)")
     s.add_argument("mappings", type=Path, nargs="+")
     s.add_argument("--gold", type=Path, default=RESULTS / "meal" / "reference" / "gold_claude.json")
     s.add_argument("--out-dir", type=Path, default=RESULTS / "meal" / "gold_eval")
+
+    s = sub.add_parser("meal-rubric-eval", help="블라인드 정답 규칙으로 식사 매핑 채점 (식사 단위 평균 + 95%% 구간)")
+    s.add_argument("mappings", type=Path, nargs="+")
+    s.add_argument("--rubric", type=Path, default=RESULTS / "meal" / "reference" / "gold_test_rubric.json")
+    s.add_argument("--split", type=Path, default=RESULTS / "meal" / "reference" / "split.json")
+    s.add_argument("--which", default="test")
+    s.add_argument("--out-dir", type=Path, default=RESULTS / "meal" / "rubric_eval")
 
     s = sub.add_parser("evaluate", help="정답 매핑 없이 평가 → results/eval_report.json")
     s.add_argument("--mapping", type=Path, default=MAPPING)
@@ -1742,8 +2209,13 @@ def main():
         judge(a.mappings, a.out_dir, a.model, a.quantize, a.gpu)
     elif a.command == "meal-eval":
         meal_eval(a.mappings, a.out_dir, a.model, a.quantize, a.gpu, a.sets)
+    elif a.command == "meal-fast":
+        meal_fast(a.out_dir, a.prompt, a.top, a.min_confidence, a.model, a.quantize, a.gpu, a.sets, a.items, a.select,
+                  not a.no_stop_on_repeat, a.vote_batch, a.score_runs)
     elif a.command == "meal-gold-eval":
         meal_gold_eval(a.mappings, a.gold, a.out_dir)
+    elif a.command == "meal-rubric-eval":
+        meal_rubric_eval(a.mappings, a.rubric, a.split, a.out_dir, a.which)
     elif a.command == "evaluate":
         evaluate(a.mapping, a.others, a.out)
     elif a.command == "compare":
