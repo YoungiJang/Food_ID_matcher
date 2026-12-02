@@ -799,7 +799,17 @@ For each item give:
 - descriptions: 2 short descriptions of the food in the style of the USDA FNDDS food database, which names foods generically by what they are made of (e.g. "Chicken noodle soup, home recipe", "Tortilla chips, plain", "Orange juice, 100%, freshly squeezed")
 - confidence: 0.0-1.0 that this food is really in the photos
 Answer only JSON: {"foods": [{"name": "...", "components": ["..."], "cooking": "...", "descriptions": ["...", "..."], "confidence": 0.0}]}"""
-VLM_PROMPTS = {"v3": VLM_PROMPT_V3, "v4": VLM_PROMPT_V4, "v5": VLM_PROMPT_V5, "v6": VLM_PROMPT_V6, "v8": VLM_PROMPT_V8}
+# v9: v8 + 음료·포장 과자·디저트는 종류와 맛까지 (v8 은 "drink", "snack" 처럼 일반적인 이름이 많아 매핑이 약했다).
+# 예시는 예시 세트의 음식과 겹치지 않게 골랐다.
+VLM_PROMPT_V9 = VLM_PROMPT_V8.replace(
+    "Use a general name only when the photos do not show more.",
+    "For drinks, packaged snacks and desserts, say what kind and flavor they are (e.g. 'grape soda', 'lemon iced tea', "
+    "'soy milk', 'seaweed crackers', 'corn puffs', 'chocolate mousse cake'), using the color, logo and any readable text on "
+    "the can, bottle, carton or bag (the text may be Chinese, Korean or Japanese) and the color of the drink. "
+    "Use a general name only when the photos do not show more.")
+assert VLM_PROMPT_V9 != VLM_PROMPT_V8
+VLM_PROMPTS = {"v3": VLM_PROMPT_V3, "v4": VLM_PROMPT_V4, "v5": VLM_PROMPT_V5, "v6": VLM_PROMPT_V6, "v8": VLM_PROMPT_V8,
+               "v9": VLM_PROMPT_V9}
 
 
 def meal_sets(root=MEAL_SETS):
@@ -997,16 +1007,20 @@ def filter_meal_foods(meals, min_confidence=None):
     음식마다 원래 번호(index)를 남겨 키가 바뀌지 않게 하고, 뺀 항목은 meal["dropped"] 에 이유와 함께 남긴다.
     min_confidence 가 있으면 VLM 이 매긴 confidence 가 그보다 낮은 항목도 뺀다 (사진에 없는 음식을 줄이려는 것).
     v8 + 참고 정답표 기준으로 0.8 이 가장 균형이 좋았다 (없는 음식 14→8개, 필수 음식 재현율 그대로).
+    같은 이름이 다시 나오면 뺀다. 프롬프트가 길어지면(v6, v9) 8B VLM 이 같은 항목을 목록 상한까지 반복했다.
     """
     for meal in meals:
-        kept, dropped = [], meal.get("dropped", [])
+        kept, dropped, seen = [], meal.get("dropped", []), set()
         for i, f in enumerate(meal["foods"], 1):
             f.setdefault("index", i)
+            name = re.sub(r"\s+", " ", f["name"].strip().lower())
             head = re.split(r"\bwith\b", f["name"], maxsplit=1, flags=re.I)[0]  # "Sandwich with ketchup" 은 샌드위치
-            why = ("condiment" if CONDIMENTS.search(head) else
+            why = ("duplicate" if name in seen else
+                   "condiment" if CONDIMENTS.search(head) else
                    f"under {MIN_GRAMS} g" if f.get("grams", MIN_GRAMS) < MIN_GRAMS else
                    f"confidence under {min_confidence}" if min_confidence is not None
                    and f.get("confidence", 1) < min_confidence else "")
+            seen.add(name)
             (dropped.append({**f, "dropped_because": why}) if why else kept.append(f))
         meal["foods"], meal["dropped"] = kept, dropped
     return meals
