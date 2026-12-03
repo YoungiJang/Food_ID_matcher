@@ -16,7 +16,7 @@
     retrieve / llm-match --items ...  같은 검색·선택 절차. llm-match --vlm 이면 VLM 이 사진도 보고 고른다
     meal-nutrients       매핑 + 그램 → 음식별·식사별 영양소
     meal-labels / meal-reference / meal-merge   평가·비교용 입력 만들기
-    meal-fast            현재 설정: 모델 상주, v8 인식 → 정리 → 검색 → 점수 선택 (답 기호의 확률, 생성 없음). 식사당 약 19초
+    meal-fast            현재 설정: 모델 상주, v11 인식 → 정리 → 검색 → 점수 선택 (답 기호의 확률, 생성 없음). 식사당 약 16초
     meal-rubric-eval     블라인드 정답 규칙으로 채점 (평가용 식사, 식사 단위 평균 + 95% 구간). 현재 기준 평가 (GPU 불필요)
     meal-gold-eval       개발용 10세트의 참고 정답표로 채점 (GPU 불필요)
     vlm-judge / meal-eval  평가 전용 VLM(Mistral-Small-3.1) 채점. 심사 모델이 약해 참고용
@@ -901,8 +901,17 @@ Do not list sauces, condiments, dips or seasonings (e.g. soy sauce, mustard, sal
 Look closely before naming a food: name it as specifically as the photos allow, judging from its color, contents, shape and packaging (e.g. 'chicken noodle soup' rather than 'soup', 'tortilla chips' rather than 'snack', 'orange juice' rather than 'drink'). Use a general name only when the photos do not show more.
 Confidence that the food is really in the photos: 0.9-1.0 if clearly visible and identifiable, 0.5-0.8 if partly visible or its kind is uncertain, below 0.5 if you are guessing.
 Answer only JSON: {"foods": [["<name>", <confidence>], ...]}"""
+# v10: v8 에서 FNDDS 식 설명을 2개 → 1개 (v8 은 같은 문장을 두 번 쓰는 경우가 많았다. 답이 짧을수록 인식이 빠르다)
+VLM_PROMPT_V10 = VLM_PROMPT_V8.replace(
+    '- descriptions: 2 short descriptions of the food in the style of the USDA FNDDS food database, which names foods generically by what they are made of (e.g. "Chicken noodle soup, home recipe", "Tortilla chips, plain", "Orange juice, 100%, freshly squeezed")',
+    '- description: one short description of the food in the style of the USDA FNDDS food database, which names foods generically by what they are made of (e.g. "Chicken noodle soup, home recipe", "Tortilla chips, plain", "Orange juice, 100%, freshly squeezed")'
+).replace('"descriptions": ["...", "..."]', '"description": "..."')
+# v11: v10 + 재료는 3개까지
+VLM_PROMPT_V11 = VLM_PROMPT_V10.replace("- components: main visible ingredients", "- components: up to 3 main visible ingredients")
+assert VLM_PROMPT_V10 != VLM_PROMPT_V8 and '"description": "..."' in VLM_PROMPT_V10 and VLM_PROMPT_V11 != VLM_PROMPT_V10
 VLM_PROMPTS = {"v3": VLM_PROMPT_V3, "v4": VLM_PROMPT_V4, "v5": VLM_PROMPT_V5, "v6": VLM_PROMPT_V6, "v8": VLM_PROMPT_V8,
-               "v9": VLM_PROMPT_V9, "fast": VLM_PROMPT_FAST, "names": VLM_PROMPT_NAMES, "names2": VLM_PROMPT_NAMES2}
+               "v9": VLM_PROMPT_V9, "fast": VLM_PROMPT_FAST, "names": VLM_PROMPT_NAMES, "names2": VLM_PROMPT_NAMES2,
+               "v10": VLM_PROMPT_V10, "v11": VLM_PROMPT_V11}
 
 
 def normalize_foods(ans):
@@ -1494,11 +1503,11 @@ def score_select(generate, foods, cands, frames, ingredients, runs=3, seed=0, re
     return rows
 
 
-def meal_fast(out_dir, prompt="v8", top=40, min_confidence=0.8, model_name=VLM_MODEL, quantize="none", gpu=0,
+def meal_fast(out_dir, prompt="v11", top=40, min_confidence=0.8, model_name=VLM_MODEL, quantize="none", gpu=0,
               root=MEAL_SETS, items=None, select="score", stop_on_repeat=True, vote_batch=5, score_runs=3):
     """실행 시 경로: 모델을 한 번 띄워 두고 식사마다 인식 → 검색 → 선택. 단계별 시간을 잰다.
 
-    기본값은 현재 설정(v8 인식 + meal-filter + 검색 40개 + 음식마다 5회 다수결, 규칙 v2, none-policy keep)과 같은 판단이고,
+    기본값: v11 인식(설명 1개, 재료 3개까지) + meal-filter + 검색 40개 + 점수 선택(순서 3번 평균, 규칙 v2).
     계산만 빠르게 한다: 모델 상주, FNDDS 임베딩 캐시(data/fndds_embeddings.pt), 5회 다수결을 동시 생성(generate.batch),
     인식에서 같은 이름이 세 번째 나오면 생성 중단(stop_on_repeat. 반복 항목은 어차피 meal-filter 가 뺀다).
     - items 를 주면 인식은 건너뛰고 그 결과를 쓴다
@@ -2133,9 +2142,9 @@ def main():
     llm_options(s, VLM_JUDGE_MODEL)
     s.set_defaults(quantize="4bit")
 
-    s = sub.add_parser("meal-fast", help="식사 사진 → FNDDS 매핑 (현재 설정: v8 인식 + 점수 선택). 모델 상주, 단계별 시간 측정")
+    s = sub.add_parser("meal-fast", help="식사 사진 → FNDDS 매핑 (현재 설정: v11 인식 + 점수 선택). 모델 상주, 단계별 시간 측정")
     s.add_argument("--out-dir", type=Path, required=True)
-    s.add_argument("--prompt", choices=sorted(VLM_PROMPTS), default="v8")
+    s.add_argument("--prompt", choices=sorted(VLM_PROMPTS), default="v11")
     s.add_argument("--top", type=int, default=40, help="음식마다 보여 줄 후보 수")
     s.add_argument("--select", choices=["vote", "batch", "score"], default="score",
                    help="vote: 음식마다 5회 다수결(생성) / batch: 식사 전체를 한 번에 생성 / score: 생성 없이 답 기호 확률로 고름")
